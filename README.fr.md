@@ -84,7 +84,7 @@ automatiquement pour toute question liée à la publicité. Elle fournit :
 
 - **Expertise GAQL** — connaît la syntaxe Google Ads Query Language, les
   patterns courants et la conversion en micro-unités de coût
-- **Connaissance API v22** — version actuelle de l'API, patterns
+- **Connaissance API v26** — version actuelle de l'API, patterns
   d'authentification, limites de débit
 - **Analyse de campagne** — tendances, anomalies, sous-performeurs, allocation
   budgétaire
@@ -160,7 +160,7 @@ La documentation complète est disponible sur le
 - [Référence des commandes](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Commands-Reference)
   — Documentation complète des trois commandes avec exemples
 - [Compétence d'agent Google Ads](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Google-Ads-Agent-Skill)
-  — Patterns GAQL, connaissance API v22, sécurité en écriture
+  — Patterns GAQL, connaissance API v26, sécurité en écriture
 - [Configuration](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Configuration)
   — Paramètres, variables d'environnement, sélection de modèle
 - [Projets associés](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Related-Projects)
@@ -411,7 +411,7 @@ gemini --include-directories ../lib,../docs
 #### Utiliser un modèle spécifique
 
 ```bash
-gemini -m gemini-2.5-flash
+gemini -m gemini-3.8-flash
 ```
 
 #### Mode non interactif pour les scripts

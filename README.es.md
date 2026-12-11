@@ -85,7 +85,7 @@ automáticamente para cualquier pregunta relacionada con publicidad. Proporciona
 
 - **Experiencia GAQL** — conoce la sintaxis de Google Ads Query Language,
   patrones comunes y conversión de micro-unidades de coste
-- **Conocimiento de API v22** — versión actual de la API, patrones de
+- **Conocimiento de API v26** — versión actual de la API, patrones de
   autenticación, límites de velocidad
 - **Análisis de campañas** — tendencias, anomalías, bajo rendimiento, asignación
   de presupuesto
@@ -157,7 +157,7 @@ La documentación completa está disponible en el
 - [Referencia de comandos](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Commands-Reference)
   — Documentación completa de los tres comandos con ejemplos
 - [Habilidad de agente Google Ads](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Google-Ads-Agent-Skill)
-  — Patrones GAQL, conocimiento API v22, seguridad de escritura
+  — Patrones GAQL, conocimiento API v26, seguridad de escritura
 - [Configuración](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Configuration)
   — Ajustes, variables de entorno, selección de modelo
 - [Proyectos relacionados](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Related-Projects)
@@ -365,7 +365,7 @@ Para cuentas Google Workspace y otros métodos de autenticación, consulta la
 ```bash
 gemini
 gemini --include-directories ../lib,../docs
-gemini -m gemini-2.5-flash
+gemini -m gemini-3.8-flash
 gemini -p "Explain the architecture of this codebase"
 gemini -p "Explain the architecture of this codebase" --output-format json
 gemini -p "Run tests and deploy" --output-format stream-json

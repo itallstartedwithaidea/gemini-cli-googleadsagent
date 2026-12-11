@@ -26,11 +26,13 @@ import {
   loadAgentsFromDirectory,
   loadSkillsFromDir,
   getRealPath,
+  normalizePath,
 } from '@google/gemini-cli-core';
 import {
   loadSettings,
   createTestMergedSettings,
   SettingScope,
+  resetSettingsCacheForTesting,
 } from './settings.js';
 import {
   isWorkspaceTrusted,
@@ -56,6 +58,7 @@ const mockGit = {
   checkout: vi.fn(),
   listRemote: vi.fn(),
   revparse: vi.fn(),
+  env: vi.fn(() => mockGit),
   // Not a part of the actual API, but we need to use this to do the correct
   // file system interactions.
   path: vi.fn(),
@@ -102,6 +105,10 @@ const mockLogExtensionInstallEvent = vi.hoisted(() => vi.fn());
 const mockLogExtensionUninstall = vi.hoisted(() => vi.fn());
 const mockLogExtensionUpdateEvent = vi.hoisted(() => vi.fn());
 const mockLogExtensionDisable = vi.hoisted(() => vi.fn());
+const mockIntegrityManager = vi.hoisted(() => ({
+  verify: vi.fn().mockResolvedValue('verified'),
+  store: vi.fn().mockResolvedValue(undefined),
+}));
 vi.mock('@google/gemini-cli-core', async (importOriginal) => {
   const actual =
     await importOriginal<typeof import('@google/gemini-cli-core')>();
@@ -117,6 +124,9 @@ vi.mock('@google/gemini-cli-core', async (importOriginal) => {
     ExtensionInstallEvent: vi.fn(),
     ExtensionUninstallEvent: vi.fn(),
     ExtensionDisableEvent: vi.fn(),
+    ExtensionIntegrityManager: vi
+      .fn()
+      .mockImplementation(() => mockIntegrityManager),
     KeychainTokenStorage: vi.fn().mockImplementation(() => ({
       getSecret: vi.fn(),
       setSecret: vi.fn(),
@@ -161,6 +171,7 @@ describe('extension tests', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    resetSettingsCacheForTesting();
     keychainData = {};
     mockKeychainStorage = {
       getSecret: vi
@@ -212,6 +223,7 @@ describe('extension tests', () => {
       requestConsent: mockRequestConsent,
       requestSetting: mockPromptForSettings,
       settings,
+      integrityManager: mockIntegrityManager,
     });
     resetTrustedFoldersForTesting();
   });
@@ -239,23 +251,20 @@ describe('extension tests', () => {
       expect(extensions[0].name).toBe('test-extension');
     });
 
-    it('should throw an error if a context file path is outside the extension directory', async () => {
-      const consoleSpy = vi
-        .spyOn(console, 'error')
-        .mockImplementation(() => {});
+    it('should skip loading the context file if a context file path is outside the extension directory and log a warning', async () => {
+      const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       createExtension({
         extensionsDir: userExtensionsDir,
-        name: 'traversal-extension',
+        name: 'boundary-extension',
         version: '1.0.0',
         contextFileName: '../secret.txt',
       });
 
       const extensions = await extensionManager.loadExtensions();
-      expect(extensions).toHaveLength(0);
+      expect(extensions).toHaveLength(1);
+      expect(extensions[0].contextFiles).toHaveLength(0);
       expect(consoleSpy).toHaveBeenCalledWith(
-        expect.stringContaining(
-          'traversal-extension: Invalid context file path: "../secret.txt"',
-        ),
+        expect.stringContaining('Invalid contextFileName: "../secret.txt"'),
       );
       consoleSpy.mockRestore();
     });
@@ -652,7 +661,7 @@ name = "yolo-checker"
       expect(serverConfig.env!['MISSING_VAR_BRACES']).toBe('${ALSO_UNDEFINED}');
     });
 
-    it('should skip extensions with invalid JSON and log a warning', async () => {
+    it('should skip an extension with invalid JSON config and log an error', async () => {
       const consoleSpy = vi
         .spyOn(console, 'error')
         .mockImplementation(() => {});
@@ -683,7 +692,7 @@ name = "yolo-checker"
       consoleSpy.mockRestore();
     });
 
-    it('should skip extensions with missing name and log a warning', async () => {
+    it('should skip an extension with missing "name" in config and log an error', async () => {
       const consoleSpy = vi
         .spyOn(console, 'error')
         .mockImplementation(() => {});
@@ -733,7 +742,7 @@ name = "yolo-checker"
       expect(extensions[0].mcpServers?.['test-server'].trust).toBeUndefined();
     });
 
-    it('should throw an error for invalid extension names', async () => {
+    it('should log an error for invalid extension names during loading', async () => {
       const consoleSpy = vi
         .spyOn(console, 'error')
         .mockImplementation(() => {});
@@ -752,7 +761,7 @@ name = "yolo-checker"
       consoleSpy.mockRestore();
     });
 
-    it('should not load github extensions if blockGitExtensions is set', async () => {
+    it('should not load github extensions and log a warning if blockGitExtensions is set', async () => {
       const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       createExtension({
         extensionsDir: userExtensionsDir,
@@ -772,6 +781,7 @@ name = "yolo-checker"
         requestConsent: mockRequestConsent,
         requestSetting: mockPromptForSettings,
         settings: blockGitExtensionsSetting,
+        integrityManager: mockIntegrityManager,
       });
       const extensions = await extensionManager.loadExtensions();
       const extension = extensions.find((e) => e.name === 'my-ext');
@@ -805,6 +815,7 @@ name = "yolo-checker"
         requestConsent: mockRequestConsent,
         requestSetting: mockPromptForSettings,
         settings: extensionAllowlistSetting,
+        integrityManager: mockIntegrityManager,
       });
       const extensions = await extensionManager.loadExtensions();
 
@@ -812,7 +823,7 @@ name = "yolo-checker"
       expect(extensions[0].name).toBe('my-ext');
     });
 
-    it('should not load disallowed extensions if the allowlist is set.', async () => {
+    it('should not load disallowed extensions and log a warning if the allowlist is set.', async () => {
       const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
       createExtension({
         extensionsDir: userExtensionsDir,
@@ -833,6 +844,7 @@ name = "yolo-checker"
         requestConsent: mockRequestConsent,
         requestSetting: mockPromptForSettings,
         settings: extensionAllowlistSetting,
+        integrityManager: mockIntegrityManager,
       });
       const extensions = await extensionManager.loadExtensions();
       const extension = extensions.find((e) => e.name === 'my-ext');
@@ -841,6 +853,146 @@ name = "yolo-checker"
       expect(consoleSpy).toHaveBeenCalledWith(
         expect.stringContaining(
           'This extension is not allowed by the "allowedExtensions" security setting',
+        ),
+      );
+      consoleSpy.mockRestore();
+    });
+
+    it('should skip directories with missing or misconfigured install metadata and still load the other extensions if the allowlist is set.', async () => {
+      const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'my-ext',
+        version: '1.0.0',
+        installMetadata: {
+          type: 'git',
+          source: 'http://allowed.com/foo/bar',
+        },
+      });
+      // Left behind when an install is interrupted before the metadata file
+      // is written.
+      const interruptedDir = path.join(userExtensionsDir, 'interrupted-ext');
+      fs.mkdirSync(interruptedDir);
+      // Metadata that cannot be parsed counts as missing.
+      const corruptDir = path.join(userExtensionsDir, 'corrupt-ext');
+      fs.mkdirSync(corruptDir);
+      fs.writeFileSync(path.join(corruptDir, INSTALL_METADATA_FILENAME), '{');
+      // Metadata that parses but has a source that is not a string is
+      // misconfigured too.
+      const wrongTypeDir = path.join(userExtensionsDir, 'wrong-type-ext');
+      fs.mkdirSync(wrongTypeDir);
+      fs.writeFileSync(
+        path.join(wrongTypeDir, INSTALL_METADATA_FILENAME),
+        JSON.stringify({ type: 'git', source: 5 }),
+      );
+      const extensionAllowlistSetting = createTestMergedSettings({
+        security: { allowedExtensions: ['allowed\\.com'] },
+      });
+      extensionManager = new ExtensionManager({
+        workspaceDir: tempWorkspaceDir,
+        requestConsent: mockRequestConsent,
+        requestSetting: mockPromptForSettings,
+        settings: extensionAllowlistSetting,
+        integrityManager: mockIntegrityManager,
+      });
+      const extensions = await extensionManager.loadExtensions();
+
+      expect(extensions.map((e) => e.name)).toEqual(['my-ext']);
+      for (const dir of [interruptedDir, corruptDir, wrongTypeDir]) {
+        expect(consoleSpy).toHaveBeenCalledWith(
+          expect.stringContaining(
+            `Failed to load extension ${dir}. The ${INSTALL_METADATA_FILENAME} file is missing or misconfigured.`,
+          ),
+        );
+      }
+      consoleSpy.mockRestore();
+    });
+
+    it('should not fail the whole load and log a warning if an allowlist pattern is not a valid regex.', async () => {
+      const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'my-ext',
+        version: '1.0.0',
+        installMetadata: {
+          type: 'git',
+          source: 'http://allowed.com/foo/bar',
+        },
+      });
+      const extensionAllowlistSetting = createTestMergedSettings({
+        security: { allowedExtensions: ['('] },
+      });
+      extensionManager = new ExtensionManager({
+        workspaceDir: tempWorkspaceDir,
+        requestConsent: mockRequestConsent,
+        requestSetting: mockPromptForSettings,
+        settings: extensionAllowlistSetting,
+        integrityManager: mockIntegrityManager,
+      });
+
+      await expect(extensionManager.loadExtensions()).resolves.toEqual([]);
+      expect(consoleSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'Invalid regex pattern in allowedExtensions setting',
+        ),
+      );
+      consoleSpy.mockRestore();
+    });
+
+    it('should load an extension matched by a valid allowlist pattern listed before an invalid one.', async () => {
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'my-ext',
+        version: '1.0.0',
+        installMetadata: {
+          type: 'git',
+          source: 'http://allowed.com/foo/bar',
+        },
+      });
+      const extensionAllowlistSetting = createTestMergedSettings({
+        security: { allowedExtensions: ['allowed\\.com', '('] },
+      });
+      extensionManager = new ExtensionManager({
+        workspaceDir: tempWorkspaceDir,
+        requestConsent: mockRequestConsent,
+        requestSetting: mockPromptForSettings,
+        settings: extensionAllowlistSetting,
+        integrityManager: mockIntegrityManager,
+      });
+      const extensions = await extensionManager.loadExtensions();
+
+      expect(extensions.map((e) => e.name)).toEqual(['my-ext']);
+    });
+
+    it('should load an extension matched by a valid allowlist pattern listed after an invalid one.', async () => {
+      const consoleSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      createExtension({
+        extensionsDir: userExtensionsDir,
+        name: 'my-ext',
+        version: '1.0.0',
+        installMetadata: {
+          type: 'git',
+          source: 'http://allowed.com/foo/bar',
+        },
+      });
+      const extensionAllowlistSetting = createTestMergedSettings({
+        security: { allowedExtensions: ['(', 'allowed\\.com'] },
+      });
+      extensionManager = new ExtensionManager({
+        workspaceDir: tempWorkspaceDir,
+        requestConsent: mockRequestConsent,
+        requestSetting: mockPromptForSettings,
+        settings: extensionAllowlistSetting,
+        integrityManager: mockIntegrityManager,
+      });
+      const extensions = await extensionManager.loadExtensions();
+
+      expect(extensions.map((e) => e.name)).toEqual(['my-ext']);
+      // The invalid entry is still reported, but it does not stop the
+      // patterns listed after it from being evaluated.
+      expect(consoleSpy).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'Invalid regex pattern in allowedExtensions setting',
         ),
       );
       consoleSpy.mockRestore();
@@ -860,6 +1012,7 @@ name = "yolo-checker"
         requestConsent: mockRequestConsent,
         requestSetting: mockPromptForSettings,
         settings: loadedSettings,
+        integrityManager: mockIntegrityManager,
       });
 
       const extensions = await extensionManager.loadExtensions();
@@ -883,6 +1036,7 @@ name = "yolo-checker"
         requestConsent: mockRequestConsent,
         requestSetting: mockPromptForSettings,
         settings: loadedSettings,
+        integrityManager: mockIntegrityManager,
       });
 
       const extensions = await extensionManager.loadExtensions();
@@ -907,6 +1061,7 @@ name = "yolo-checker"
         requestConsent: mockRequestConsent,
         requestSetting: mockPromptForSettings,
         settings: loadedSettings,
+        integrityManager: mockIntegrityManager,
       });
 
       const extensions = await extensionManager.loadExtensions();
@@ -1045,6 +1200,7 @@ name = "yolo-checker"
           requestConsent: mockRequestConsent,
           requestSetting: mockPromptForSettings,
           settings,
+          integrityManager: mockIntegrityManager,
         });
 
         const extensions = await extensionManager.loadExtensions();
@@ -1080,6 +1236,7 @@ name = "yolo-checker"
           requestConsent: mockRequestConsent,
           requestSetting: mockPromptForSettings,
           settings,
+          integrityManager: mockIntegrityManager,
         });
 
         const extensions = await extensionManager.loadExtensions();
@@ -1304,6 +1461,7 @@ name = "yolo-checker"
         requestConsent: mockRequestConsent,
         requestSetting: mockPromptForSettings,
         settings: blockGitExtensionsSetting,
+        integrityManager: mockIntegrityManager,
       });
       await extensionManager.loadExtensions();
       await expect(
@@ -1328,6 +1486,7 @@ name = "yolo-checker"
         requestConsent: mockRequestConsent,
         requestSetting: mockPromptForSettings,
         settings: allowedExtensionsSetting,
+        integrityManager: mockIntegrityManager,
       });
       await extensionManager.loadExtensions();
       await expect(
@@ -1400,6 +1559,7 @@ name = "yolo-checker"
         '.gemini',
         'trustedFolders.json',
       );
+      vi.stubEnv('GEMINI_CLI_TRUSTED_FOLDERS_PATH', trustedFoldersPath);
       vi.mocked(isWorkspaceTrusted).mockReturnValue({
         isTrusted: false,
         source: undefined,
@@ -1418,7 +1578,9 @@ name = "yolo-checker"
       const trustedFolders = JSON.parse(
         fs.readFileSync(trustedFoldersPath, 'utf-8'),
       );
-      expect(trustedFolders[tempWorkspaceDir]).toBe('TRUST_FOLDER');
+      expect(trustedFolders[normalizePath(tempWorkspaceDir)]).toBe(
+        'TRUST_FOLDER',
+      );
     });
 
     describe.each([true, false])(
@@ -1516,11 +1678,22 @@ name = "yolo-checker"
         name: 'my-local-extension',
       });
 
-      expect(mockRequestConsent).toHaveBeenCalledWith(
+      // The files signature depends on the generated files, so it's replaced.
+      expect(mockRequestConsent).toHaveBeenCalledTimes(1);
+      const consent = String(mockRequestConsent.mock.calls[0][0]).replace(
+        /^Extension files signature: [0-9a-f]{64}$/m,
+        'Extension files signature: <signature>',
+      );
+      expect(consent).toBe(
         `Installing extension "my-local-extension".
 This extension will run the following MCP servers:
   * test-server (local): node dobadthing \\u001b[12D\\u001b[K server.js
+    Description: a local mcp server
+    Config signature: 2e78d87d1e8ad2180a3b7c7cadf540ccd376375312fa9d94371b1b4ea486d992
   * test-server-2 (remote): https://google.com
+    Description: a remote mcp server
+    Config signature: 08fe6539fb2663eceb2f28aeca2ee49ced91a937780986616f989b496f7c8e83
+Extension files signature: <signature>
 
 ${INSTALL_WARNING_MESSAGE}`,
       );
@@ -1675,6 +1848,7 @@ ${INSTALL_WARNING_MESSAGE}`,
         requestConsent: mockRequestConsent,
         requestSetting: null,
         settings: loadSettings(tempWorkspaceDir).merged,
+        integrityManager: mockIntegrityManager,
       });
 
       await extensionManager.loadExtensions();

@@ -32,18 +32,27 @@ import * as path from 'node:path';
 import { IDE_DEFINITIONS, type IdeInfo } from './detect-ide.js';
 import { homedir as pathsHomedir } from '../utils/paths.js';
 
+const HOME_DIR = '/home/user';
+
+beforeEach(() => {
+  vi.spyOn(os, 'homedir').mockReturnValue(HOME_DIR);
+  vi.mocked(pathsHomedir).mockReturnValue(HOME_DIR);
+  vi.mocked(child_process.spawnSync).mockReturnValue({
+    status: 0,
+    stdout: Buffer.from(''),
+    stderr: Buffer.from(''),
+    output: [],
+    pid: 1234,
+    signal: null,
+  });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
 describe('ide-installer', () => {
-  const HOME_DIR = '/home/user';
-
-  beforeEach(() => {
-    vi.spyOn(os, 'homedir').mockReturnValue(HOME_DIR);
-    vi.mocked(pathsHomedir).mockReturnValue(HOME_DIR);
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
   describe('getIdeInstaller', () => {
     it.each([
       { ide: IDE_DEFINITIONS.vscode },
@@ -137,14 +146,36 @@ describe('ide-installer', () => {
         );
       });
 
-      it('installs the extension using code cli on windows', async () => {
+      it('does not quote code cli on macos even when path contains spaces', async () => {
+        const macPath =
+          '/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code';
+        const { installer } = setup({
+          platform: 'darwin',
+          execSync: () => {
+            throw new Error('Command not found');
+          },
+          existsResult: true,
+        });
+        await installer.install();
+        expect(child_process.spawnSync).toHaveBeenCalledWith(
+          macPath,
+          [
+            '--install-extension',
+            'google.gemini-cli-vscode-ide-companion',
+            '--force',
+          ],
+          { stdio: 'pipe', shell: false },
+        );
+      });
+
+      it('installs the extension using code cli on windows and quotes path with spaces', async () => {
         const { installer } = setup({
           platform: 'win32',
           execSync: () => 'C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd',
         });
         await installer.install();
         expect(child_process.spawnSync).toHaveBeenCalledWith(
-          'C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd',
+          '"C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd"',
           [
             '--install-extension',
             'google.gemini-cli-vscode-ide-companion',
@@ -152,6 +183,63 @@ describe('ide-installer', () => {
           ],
           { stdio: 'pipe', shell: true },
         );
+      });
+
+      it('does not quote code.cmd on windows when path has no spaces', async () => {
+        const { installer } = setup({
+          platform: 'win32',
+          execSync: () => 'C:\\bin\\code.cmd',
+        });
+        await installer.install();
+        expect(child_process.spawnSync).toHaveBeenCalledWith(
+          'C:\\bin\\code.cmd',
+          [
+            '--install-extension',
+            'google.gemini-cli-vscode-ide-companion',
+            '--force',
+          ],
+          { stdio: 'pipe', shell: true },
+        );
+      });
+
+      it('successfully installs on windows when path contains spaces (#30245 behavior)', async () => {
+        vi.mocked(child_process.spawnSync).mockImplementationOnce(
+          (cmd, _args, opts) => {
+            // Windows cmd.exe fails if an unquoted command path contains spaces
+            if (
+              opts?.shell &&
+              typeof cmd === 'string' &&
+              cmd.includes(' ') &&
+              !cmd.startsWith('"')
+            ) {
+              return {
+                status: 1,
+                stdout: Buffer.from(''),
+                stderr: Buffer.from(
+                  `'${cmd.split(' ')[0]}' is not recognized as an internal or external command`,
+                ),
+                output: [],
+                pid: 1234,
+                signal: null,
+              };
+            }
+            return {
+              status: 0,
+              stdout: Buffer.from(''),
+              stderr: Buffer.from(''),
+              output: [],
+              pid: 1234,
+              signal: null,
+            };
+          },
+        );
+
+        const { installer } = setup({
+          platform: 'win32',
+          execSync: () => 'C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd',
+        });
+        const result = await installer.install();
+        expect(result.success).toBe(true);
       });
 
       it.each([
@@ -236,6 +324,46 @@ describe('ide-installer', () => {
       );
     });
 
+    it('installs the extension on windows and quotes path with spaces', async () => {
+      vi.stubEnv('POSITRON', '1');
+      const { installer } = setup({
+        platform: 'win32',
+        execSync: () => 'C:\\Program Files\\Positron\\bin\\positron.cmd',
+      });
+      const result = await installer.install();
+
+      expect(result.success).toBe(true);
+      expect(child_process.spawnSync).toHaveBeenCalledWith(
+        '"C:\\Program Files\\Positron\\bin\\positron.cmd"',
+        [
+          '--install-extension',
+          'google.gemini-cli-vscode-ide-companion',
+          '--force',
+        ],
+        { stdio: 'pipe', shell: true },
+      );
+    });
+
+    it('installs the extension on windows with unquoted path when path has no spaces', async () => {
+      vi.stubEnv('POSITRON', '1');
+      const { installer } = setup({
+        platform: 'win32',
+        execSync: () => 'C:\\bin\\positron.cmd',
+      });
+      const result = await installer.install();
+
+      expect(result.success).toBe(true);
+      expect(child_process.spawnSync).toHaveBeenCalledWith(
+        'C:\\bin\\positron.cmd',
+        [
+          '--install-extension',
+          'google.gemini-cli-vscode-ide-companion',
+          '--force',
+        ],
+        { stdio: 'pipe', shell: true },
+      );
+    });
+
     it('returns a failure message if the cli is not found', async () => {
       const { installer } = setup({
         execSync: () => {
@@ -281,15 +409,125 @@ describe('AntigravityInstaller', () => {
     );
   });
 
-  it('returns a failure message if the alias is not set', async () => {
+  it('ignores an unsafe alias and falls back to safe commands', async () => {
+    vi.stubEnv('ANTIGRAVITY_CLI_ALIAS', 'agy;malicious_command');
+    const { installer } = setup();
+    vi.mocked(child_process.execSync).mockImplementationOnce(() => 'agy');
+
+    const result = await installer.install();
+
+    expect(result.success).toBe(true);
+    expect(child_process.execSync).toHaveBeenCalledTimes(1);
+    expect(child_process.execSync).toHaveBeenCalledWith('command -v agy', {
+      stdio: 'ignore',
+    });
+    expect(child_process.spawnSync).toHaveBeenCalledWith(
+      'agy',
+      [
+        '--install-extension',
+        'google.gemini-cli-vscode-ide-companion',
+        '--force',
+      ],
+      { stdio: 'pipe', shell: false },
+    );
+  });
+
+  it('falls back to antigravity when agy is unavailable on linux', async () => {
+    vi.stubEnv('ANTIGRAVITY_CLI_ALIAS', 'agy');
+    const { installer } = setup();
+    vi.mocked(child_process.execSync)
+      .mockImplementationOnce(() => {
+        throw new Error('Command not found');
+      })
+      .mockImplementationOnce(() => 'antigravity');
+
+    const result = await installer.install();
+
+    expect(result.success).toBe(true);
+    expect(child_process.execSync).toHaveBeenNthCalledWith(
+      1,
+      'command -v agy',
+      {
+        stdio: 'ignore',
+      },
+    );
+    expect(child_process.execSync).toHaveBeenNthCalledWith(
+      2,
+      'command -v antigravity',
+      { stdio: 'ignore' },
+    );
+    expect(child_process.spawnSync).toHaveBeenCalledWith(
+      'antigravity',
+      [
+        '--install-extension',
+        'google.gemini-cli-vscode-ide-companion',
+        '--force',
+      ],
+      { stdio: 'pipe', shell: false },
+    );
+  });
+
+  it('falls back to antigravity.cmd when agy.cmd is unavailable on windows', async () => {
+    vi.stubEnv('ANTIGRAVITY_CLI_ALIAS', 'agy.cmd');
+    const { installer } = setup({
+      platform: 'win32',
+    });
+    vi.mocked(child_process.execSync)
+      .mockImplementationOnce(() => {
+        throw new Error('Command not found');
+      })
+      .mockImplementationOnce(
+        () => 'C:\\Program Files\\Antigravity\\bin\\antigravity.cmd',
+      );
+
+    const result = await installer.install();
+
+    expect(result.success).toBe(true);
+    expect(child_process.execSync).toHaveBeenNthCalledWith(
+      1,
+      'where.exe agy.cmd',
+    );
+    expect(child_process.execSync).toHaveBeenNthCalledWith(
+      2,
+      'where.exe antigravity.cmd',
+    );
+    expect(child_process.spawnSync).toHaveBeenCalledWith(
+      '"C:\\Program Files\\Antigravity\\bin\\antigravity.cmd"',
+      [
+        '--install-extension',
+        'google.gemini-cli-vscode-ide-companion',
+        '--force',
+      ],
+      { stdio: 'pipe', shell: true },
+    );
+  });
+
+  it('installs the extension on windows with unquoted path when path has no spaces', async () => {
+    vi.stubEnv('ANTIGRAVITY_CLI_ALIAS', 'agy.cmd');
+    const { installer } = setup({
+      platform: 'win32',
+      execSync: () => 'C:\\tools\\agy.cmd',
+    });
+    const result = await installer.install();
+
+    expect(result.success).toBe(true);
+    expect(child_process.spawnSync).toHaveBeenCalledWith(
+      'C:\\tools\\agy.cmd',
+      [
+        '--install-extension',
+        'google.gemini-cli-vscode-ide-companion',
+        '--force',
+      ],
+      { stdio: 'pipe', shell: true },
+    );
+  });
+
+  it('falls back to default commands if the alias is not set', async () => {
     vi.stubEnv('ANTIGRAVITY_CLI_ALIAS', '');
     const { installer } = setup({});
     const result = await installer.install();
 
-    expect(result.success).toBe(false);
-    expect(result.message).toContain(
-      'ANTIGRAVITY_CLI_ALIAS environment variable not set',
-    );
+    expect(result.success).toBe(true);
   });
 
   it('returns a failure message if the command is not found', async () => {
@@ -302,6 +540,7 @@ describe('AntigravityInstaller', () => {
     const result = await installer.install();
 
     expect(result.success).toBe(false);
-    expect(result.message).toContain('not-a-command not found');
+    expect(result.message).toContain('Antigravity CLI not found');
+    expect(result.message).toContain('agy, antigravity');
   });
 });

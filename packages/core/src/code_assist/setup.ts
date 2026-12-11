@@ -15,16 +15,33 @@ import {
 } from './types.js';
 import { CodeAssistServer, type HttpOptions } from './server.js';
 import type { AuthClient } from 'google-auth-library';
-import type { ValidationHandler } from '../fallback/types.js';
 import { ChangeAuthRequestedError } from '../utils/errors.js';
 import { ValidationRequiredError } from '../utils/googleQuotaErrors.js';
 import { debugLogger } from '../utils/debugLogger.js';
+import { createCache, type CacheService } from '../utils/cache.js';
+import type { Config } from '../config/config.js';
+import {
+  logOnboardingStart,
+  logOnboardingSuccess,
+  OnboardingStartEvent,
+  OnboardingSuccessEvent,
+} from '../telemetry/index.js';
 
 export class ProjectIdRequiredError extends Error {
   constructor() {
     super(
-      'This account requires setting the GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_PROJECT_ID env var. See https://goo.gle/gemini-cli-auth-docs#workspace-gca',
+      'This account requires setting the GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_PROJECT_ID env var. See https://geminicli.com/docs/get-started/authentication/#set-gcp',
     );
+    this.name = 'ProjectIdRequiredError';
+  }
+}
+
+export class InvalidNumericProjectIdError extends Error {
+  constructor(projectId: string) {
+    super(
+      `Invalid Google Cloud Project ID: "${projectId}". The GOOGLE_CLOUD_PROJECT (or GOOGLE_CLOUD_PROJECT_ID) environment variable must be set to your string-based Project ID (e.g., "my-project-123"), not your numeric Project Number. Please update your environment variables.`,
+    );
+    this.name = 'InvalidNumericProjectIdError';
   }
 }
 
@@ -35,15 +52,18 @@ export class ProjectIdRequiredError extends Error {
 export class ValidationCancelledError extends Error {
   constructor() {
     super('User cancelled account validation');
+    this.name = 'ValidationCancelledError';
   }
 }
 
 export class IneligibleTierError extends Error {
   readonly ineligibleTiers: IneligibleTier[];
 
-  constructor(ineligibleTiers: IneligibleTier[]) {
+  constructor(ineligibleTiers: IneligibleTier[], projectIdHint?: string) {
     const reasons = ineligibleTiers.map((t) => t.reasonMessage).join(', ');
-    super(reasons);
+    const message = projectIdHint ? `${reasons}\n\n${projectIdHint}` : reasons;
+    super(message);
+    this.name = 'IneligibleTierError';
     this.ineligibleTiers = ineligibleTiers;
   }
 }
@@ -53,6 +73,30 @@ export interface UserData {
   userTier: UserTierId;
   userTierName?: string;
   paidTier?: GeminiUserTier;
+  hasOnboardedPreviously?: boolean;
+}
+
+// Cache to store the results of setupUser to avoid redundant network calls.
+// The cache is keyed by the AuthClient instance. Inside each entry, we use
+// another cache keyed by project ID to ensure correctness if environment changes.
+let userDataCache = createCache<
+  AuthClient,
+  CacheService<string | undefined, Promise<UserData>>
+>({
+  storage: 'weakmap',
+});
+
+/**
+ * Resets the user data cache. Used exclusively for test isolation.
+ * @internal
+ */
+export function resetUserDataCacheForTesting() {
+  userDataCache = createCache<
+    AuthClient,
+    CacheService<string | undefined, Promise<UserData>>
+  >({
+    storage: 'weakmap',
+  });
 }
 
 /**
@@ -70,7 +114,8 @@ export interface UserData {
  * retry, auth change, or cancellation.
  *
  * @param client - The authenticated client to use for API calls
- * @param validationHandler - Optional handler for account validation flow
+ * @param config - The CLI configuration
+ * @param httpOptions - Optional HTTP options
  * @returns The user's project ID, tier ID, and tier name
  * @throws {ValidationRequiredError} If account validation is required
  * @throws {ProjectIdRequiredError} If no project ID is available and required
@@ -79,13 +124,39 @@ export interface UserData {
  */
 export async function setupUser(
   client: AuthClient,
-  validationHandler?: ValidationHandler,
+  config: Config,
   httpOptions: HttpOptions = {},
 ): Promise<UserData> {
   const projectId =
     process.env['GOOGLE_CLOUD_PROJECT'] ||
     process.env['GOOGLE_CLOUD_PROJECT_ID'] ||
     undefined;
+
+  if (projectId && /^\d+$/.test(projectId)) {
+    throw new InvalidNumericProjectIdError(projectId);
+  }
+
+  const projectCache = userDataCache.getOrCreate(client, () =>
+    createCache<string | undefined, Promise<UserData>>({
+      storage: 'map',
+      defaultTtl: 30000, // 30 seconds
+    }),
+  );
+
+  return projectCache.getOrCreate(projectId, () =>
+    _doSetupUser(client, projectId, config, httpOptions),
+  );
+}
+
+/**
+ * Internal implementation of the user setup logic.
+ */
+async function _doSetupUser(
+  client: AuthClient,
+  projectId: string | undefined,
+  config: Config,
+  httpOptions: HttpOptions = {},
+): Promise<UserData> {
   const caServer = new CodeAssistServer(
     client,
     projectId,
@@ -99,6 +170,10 @@ export async function setupUser(
     platform: 'PLATFORM_UNSPECIFIED',
     pluginType: 'GEMINI',
   };
+
+  const validationHandler = config.getValidationHandler();
+  const MAX_VALIDATION_ATTEMPTS = 3;
+  let validationAttempts = 0;
 
   let loadRes: LoadCodeAssistResponse;
   while (true) {
@@ -114,7 +189,12 @@ export async function setupUser(
       validateLoadCodeAssistResponse(loadRes);
       break;
     } catch (e) {
-      if (e instanceof ValidationRequiredError && validationHandler) {
+      if (
+        e instanceof ValidationRequiredError &&
+        validationHandler &&
+        validationAttempts < MAX_VALIDATION_ATTEMPTS
+      ) {
+        validationAttempts++;
         const intent = await validationHandler(
           e.validationLink,
           e.validationDescription,
@@ -148,6 +228,8 @@ export async function setupUser(
             UserTierId.STANDARD,
           userTierName: loadRes.paidTier?.name ?? loadRes.currentTier.name,
           paidTier: loadRes.paidTier ?? undefined,
+          hasOnboardedPreviously:
+            loadRes.currentTier.hasOnboardedPreviously ?? true,
         };
       }
 
@@ -160,6 +242,8 @@ export async function setupUser(
         loadRes.paidTier?.id ?? loadRes.currentTier.id ?? UserTierId.STANDARD,
       userTierName: loadRes.paidTier?.name ?? loadRes.currentTier.name,
       paidTier: loadRes.paidTier ?? undefined,
+      hasOnboardedPreviously:
+        loadRes.currentTier.hasOnboardedPreviously ?? true,
     };
   }
 
@@ -190,6 +274,9 @@ export async function setupUser(
     };
   }
 
+  logOnboardingStart(config, new OnboardingStartEvent());
+  const onboardingStartTime = Date.now();
+
   let lroRes = await caServer.onboardUser(onboardReq);
   if (!lroRes.done && lroRes.name) {
     const operationName = lroRes.name;
@@ -199,12 +286,18 @@ export async function setupUser(
     }
   }
 
+  logOnboardingSuccess(
+    config,
+    new OnboardingSuccessEvent(tier.name, Date.now() - onboardingStartTime),
+  );
+
   if (!lroRes.response?.cloudaicompanionProject?.id) {
     if (projectId) {
       return {
         projectId,
         userTier: tier.id ?? UserTierId.STANDARD,
         userTierName: tier.name,
+        hasOnboardedPreviously: tier.hasOnboardedPreviously ?? false,
       };
     }
 
@@ -215,12 +308,19 @@ export async function setupUser(
     projectId: lroRes.response.cloudaicompanionProject.id,
     userTier: tier.id ?? UserTierId.STANDARD,
     userTierName: tier.name,
+    hasOnboardedPreviously: tier.hasOnboardedPreviously ?? false,
   };
 }
 
+const INELIGIBLE_TIER_PROJECT_ID_HINT =
+  'If you are using a Google Cloud or Enterprise account, ensure the GOOGLE_CLOUD_PROJECT or GOOGLE_CLOUD_PROJECT_ID environment variable is set to your Google Cloud Project ID. See https://geminicli.com/docs/get-started/authentication/#set-gcp';
+
 function throwIneligibleOrProjectIdError(res: LoadCodeAssistResponse): never {
   if (res.ineligibleTiers && res.ineligibleTiers.length > 0) {
-    throw new IneligibleTierError(res.ineligibleTiers);
+    throw new IneligibleTierError(
+      res.ineligibleTiers,
+      INELIGIBLE_TIER_PROJECT_ID_HINT,
+    );
   }
   throw new ProjectIdRequiredError();
 }

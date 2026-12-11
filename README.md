@@ -24,7 +24,7 @@ extensions, digital marketing AI, paid media tools
 
 ---
 
-## Companion Extension — `google-ads-gemini-extension` v2.4.1
+## Companion Extension — `google-ads-gemini-extension`
 
 For live Google Ads API access (MCP server, 26 tools including write
 operations), pair this CLI fork with the
@@ -34,12 +34,12 @@ operations), pair this CLI fork with the
 gemini extensions install https://github.com/itallstartedwithaidea/google-ads-gemini-extension
 ```
 
-**v2.4.1 ships zero-setup sign-in.** After installing, run `/google-ads:login` —
-your browser opens to [ahmeego.com](https://ahmeego.com), you pick any Google
-account with Google Ads access, approve, and you're signed in. No Cloud Console
-setup, no client IDs, no secrets ever touch the CLI. The Google refresh token
-stays encrypted on the site; only an opaque session id is stored locally (OS
-keychain when available). Multiple identities supported with
+**Sign-in needs no setup.** After installing, run `/google-ads:login` — your
+browser opens to [ahmeego.com](https://ahmeego.com), you pick any Google account
+with Google Ads access, approve, and you're signed in. No Cloud Console setup,
+no client IDs, no secrets to paste. Only a session id is saved on your computer
+(OS keychain when available); live calls fetch the session's Google tokens and
+keep them in memory while they run. Multiple identities supported with
 `/google-ads:status`, `/google-ads:switch <email>`, `/google-ads:logout`.
 
 Full details in the
@@ -103,7 +103,7 @@ for any advertising-related question. It provides:
 
 - **GAQL expertise** — knows Google Ads Query Language syntax, common patterns,
   and cost micro conversion
-- **API v22 knowledge** — current API version, auth patterns, rate limits
+- **API v26 knowledge** — current API version, auth patterns, rate limits
 - **Campaign analysis** — trends, anomalies, underperformers, budget allocation
 - **Write safety** — always presents proposed changes before execution
 
@@ -153,7 +153,7 @@ Full documentation is available on the
 - [Commands Reference](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Commands-Reference)
   — Full docs for all three commands with examples
 - [Google Ads Agent Skill](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Google-Ads-Agent-Skill)
-  — GAQL patterns, API v22 knowledge, write safety
+  — GAQL patterns, API v26 knowledge, write safety
 - [Configuration](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Configuration)
   — Settings, env variables, model selection
 - [Related Projects](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Related-Projects)
@@ -390,7 +390,7 @@ gemini --include-directories ../lib,../docs
 #### Use specific model
 
 ```bash
-gemini -m gemini-2.5-flash
+gemini -m gemini-3.8-flash
 ```
 
 #### Non-interactive mode for scripts

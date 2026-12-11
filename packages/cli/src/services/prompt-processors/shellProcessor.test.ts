@@ -13,6 +13,7 @@ import {
   ApprovalMode,
   getShellConfiguration,
   PolicyDecision,
+  NoopSandboxManager,
 } from '@google/gemini-cli-core';
 import { quote } from 'shell-quote';
 import { createPartFromText } from '@google/genai';
@@ -77,10 +78,21 @@ describe('ShellProcessor', () => {
       getTargetDir: vi.fn().mockReturnValue('/test/dir'),
       getApprovalMode: vi.fn().mockReturnValue(ApprovalMode.DEFAULT),
       getEnableInteractiveShell: vi.fn().mockReturnValue(false),
-      getShellExecutionConfig: vi.fn().mockReturnValue({}),
+      getShellExecutionConfig: vi.fn().mockReturnValue({
+        sandboxManager: new NoopSandboxManager(),
+        sanitizationConfig: {
+          allowedEnvironmentVariables: [],
+          blockedEnvironmentVariables: [],
+          enableEnvironmentVariableRedaction: false,
+        },
+      }),
       getPolicyEngine: vi.fn().mockReturnValue({
         check: mockPolicyEngineCheck,
       }),
+      getExperimentalGemma: vi.fn().mockReturnValue(false),
+      get config() {
+        return this as unknown as Config;
+      },
     };
 
     context = createMockCommandContext({
@@ -90,7 +102,7 @@ describe('ShellProcessor', () => {
         args: 'default args',
       },
       services: {
-        config: mockConfig as Config,
+        agentContext: mockConfig as Config,
       },
       session: {
         sessionShellAllowlist: new Set(),
@@ -112,7 +124,7 @@ describe('ShellProcessor', () => {
     const prompt: PromptPipelineContent = createPromptPipelineContent('!{ls}');
     const contextWithoutConfig = createMockCommandContext({
       services: {
-        config: null,
+        agentContext: null,
       },
     });
 
@@ -689,6 +701,48 @@ describe('ShellProcessor', () => {
       await expect(processor.process(prompt, context)).rejects.toThrow(
         `Blocked command: "${expectedResolvedCommand}". Reason: Blocked by policy.`,
       );
+    });
+
+    it('should preserve $ replacement patterns literally when no shell injections are present', async () => {
+      const processor = new ShellProcessor('test-command');
+      const dollarArgs = "costs $$5 and $& and $' and $` and $1";
+      context.invocation!.args = dollarArgs;
+      const prompt: PromptPipelineContent =
+        createPromptPipelineContent('say {{args}}');
+
+      const result = await processor.process(prompt, context);
+
+      expect(result).toEqual([{ text: `say ${dollarArgs}` }]);
+      expect(mockShellExecute).not.toHaveBeenCalled();
+    });
+
+    it('should preserve $ replacement patterns literally both outside and inside !{} blocks', async () => {
+      const processor = new ShellProcessor('test-command');
+      const dollarArgs = "costs $$5 and $& and $' and $` and $1";
+      context.invocation!.args = dollarArgs;
+      const prompt: PromptPipelineContent = createPromptPipelineContent(
+        'Before: {{args}} | Cmd: !{echo {{args}}} | After: {{args}}',
+      );
+      mockShellExecute.mockReturnValue({
+        result: Promise.resolve({ ...SUCCESS_RESULT, output: 'hello' }),
+      });
+
+      const result = await processor.process(prompt, context);
+
+      const expectedEscapedArgs = getExpectedEscapedArgForPlatform(dollarArgs);
+      const expectedCommand = `echo ${expectedEscapedArgs}`;
+
+      expect(mockShellExecute).toHaveBeenCalledWith(
+        expectedCommand,
+        expect.any(String),
+        expect.any(Function),
+        expect.any(Object),
+        false,
+        expect.any(Object),
+      );
+      expect(result).toEqual([
+        { text: `Before: ${dollarArgs} | Cmd: hello | After: ${dollarArgs}` },
+      ]);
     });
   });
   describe('Real-World Escaping Scenarios', () => {

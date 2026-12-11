@@ -23,8 +23,8 @@ import {
   CoreToolCallStatus,
 } from '@google/gemini-cli-core';
 import { useInactivityTimer } from '../../hooks/useInactivityTimer.js';
-import { formatCommand } from '../../utils/keybindingUtils.js';
-import { Command } from '../../../config/keyBindings.js';
+import { formatCommand } from '../../key/keybindingUtils.js';
+import { Command } from '../../key/keyBindings.js';
 
 export const STATUS_INDICATOR_WIDTH = 3;
 
@@ -32,10 +32,12 @@ export const STATUS_INDICATOR_WIDTH = 3;
  * Returns true if the tool name corresponds to a shell tool.
  */
 export function isShellTool(name: string): boolean {
+  const normalized = name.toLowerCase();
   return (
     name === SHELL_COMMAND_NAME ||
     name === SHELL_NAME ||
-    name === SHELL_TOOL_NAME
+    name === SHELL_TOOL_NAME ||
+    normalized === 'shell'
   );
 }
 
@@ -192,7 +194,9 @@ type ToolInfoProps = {
   description: string;
   status: CoreToolCallStatus;
   emphasis: TextEmphasis;
+  progressMessage?: string;
   originalRequestName?: string;
+  isExpanded?: boolean;
 };
 
 export const ToolInfo: React.FC<ToolInfoProps> = ({
@@ -200,7 +204,9 @@ export const ToolInfo: React.FC<ToolInfoProps> = ({
   description,
   status: coreStatus,
   emphasis,
+  progressMessage: _progressMessage,
   originalRequestName,
+  isExpanded = false,
 }) => {
   const status = mapCoreStatusToDisplayStatus(coreStatus);
   const nameColor = React.useMemo<string>(() => {
@@ -222,8 +228,16 @@ export const ToolInfo: React.FC<ToolInfoProps> = ({
   const isCompletedAskUser = isCompletedAskUserTool(name, status);
 
   return (
-    <Box overflow="hidden" height={1} flexGrow={1} flexShrink={1}>
-      <Text strikethrough={status === ToolCallStatus.Canceled} wrap="truncate">
+    <Box
+      overflow="hidden"
+      height={isExpanded ? undefined : 1}
+      flexGrow={1}
+      flexShrink={1}
+    >
+      <Text
+        strikethrough={status === ToolCallStatus.Canceled}
+        wrap={isExpanded ? 'wrap' : 'truncate'}
+      >
         <Text color={nameColor} bold>
           {name}
         </Text>
@@ -262,18 +276,22 @@ export const McpProgressIndicator: React.FC<McpProgressIndicatorProps> = ({
       ? Math.min(100, Math.round((progress / total) * 100))
       : null;
 
+  const safeBarWidth = Math.max(0, Math.floor(barWidth || 0));
   let rawFilled: number;
   if (total && total > 0) {
-    rawFilled = Math.round((progress / total) * barWidth);
+    rawFilled = Math.round((progress / total) * safeBarWidth);
   } else {
-    rawFilled = Math.floor(progress) % (barWidth + 1);
+    rawFilled = Math.floor(progress) % (safeBarWidth + 1);
   }
 
   const filled = Math.max(
     0,
-    Math.min(Number.isFinite(rawFilled) ? rawFilled : 0, barWidth),
+    Math.min(
+      Number.isFinite(rawFilled) ? Math.floor(rawFilled) : 0,
+      safeBarWidth,
+    ),
   );
-  const empty = Math.max(0, barWidth - filled);
+  const empty = Math.max(0, safeBarWidth - filled);
   const progressBar = '\u2588'.repeat(filled) + '\u2591'.repeat(empty);
 
   return (

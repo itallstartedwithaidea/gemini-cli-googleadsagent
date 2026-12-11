@@ -12,18 +12,26 @@ import {
   type ToolCallRequestInfo,
   type ToolCallResponseInfo,
   type ToolResult,
+  type ToolDisplay,
   type Config,
+  type AgentLoopContext,
   type ToolLiveOutput,
 } from '../index.js';
+import { isAbortError } from '../utils/errors.js';
 import { SHELL_TOOL_NAME } from '../tools/tool-names.js';
-import { ShellToolInvocation } from '../tools/shell.js';
 import { DiscoveredMCPTool } from '../tools/mcp-tool.js';
+import { ToolOutputDistillationService } from '../context/toolDistillationService.js';
 import { executeToolWithHooks } from '../core/coreToolHookTriggers.js';
 import {
   saveTruncatedToolOutput,
   formatTruncatedToolOutput,
 } from '../utils/fileUtils.js';
 import { convertToFunctionResponse } from '../utils/generateContentResponseUtilities.js';
+import {
+  truncateFunctionResponsePart,
+  truncateToolOutput,
+} from '../utils/tool-utils.js';
+import { MAX_STORED_TOOL_OUTPUT_BYTES } from '../utils/constants.js';
 import {
   CoreToolCallStatus,
   type CompletedToolCall,
@@ -33,7 +41,7 @@ import {
   type SuccessfulToolCall,
   type CancelledToolCall,
 } from './types.js';
-import type { PartListUnion, Part } from '@google/genai';
+import type { PartListUnion, Part, PartUnion } from '@google/genai';
 import {
   GeminiCliOperation,
   GEN_AI_TOOL_CALL_ID,
@@ -49,7 +57,11 @@ export interface ToolExecutionContext {
 }
 
 export class ToolExecutor {
-  constructor(private readonly config: Config) {}
+  constructor(private readonly context: AgentLoopContext) {}
+
+  private get config(): Config {
+    return this.context.config;
+  }
 
   async execute(context: ToolExecutionContext): Promise<CompletedToolCall> {
     const { call, signal, outputUpdateHandler, onUpdateToolCall } = context;
@@ -77,6 +89,9 @@ export class ToolExecutor {
     return runInDevTraceSpan(
       {
         operation: GeminiCliOperation.ToolCall,
+        logPrompts: this.config.getTelemetryLogPromptsEnabled(),
+        tracesEnabled: this.config.getTelemetryTracesEnabled(),
+        sessionId: this.config.getSessionId(),
         attributes: {
           [GEN_AI_TOOL_NAME]: toolName,
           [GEN_AI_TOOL_CALL_ID]: callId,
@@ -89,45 +104,50 @@ export class ToolExecutor {
         let completedToolCall: CompletedToolCall;
 
         try {
-          let promise: Promise<ToolResult>;
-          if (invocation instanceof ShellToolInvocation) {
-            const setPidCallback = (pid: number) => {
-              const executingCall: ExecutingToolCall = {
-                ...call,
-                status: CoreToolCallStatus.Executing,
-                tool,
-                invocation,
-                pid,
-                startTime: 'startTime' in call ? call.startTime : undefined,
-              };
-              onUpdateToolCall(executingCall);
+          const setExecutionIdCallback = (executionId: number) => {
+            const executingCall: ExecutingToolCall = {
+              ...call,
+              status: CoreToolCallStatus.Executing,
+              tool,
+              invocation,
+              pid: executionId,
+              startTime: 'startTime' in call ? call.startTime : undefined,
             };
-            promise = executeToolWithHooks(
-              invocation,
-              toolName,
-              signal,
-              tool,
-              liveOutputCallback,
+            onUpdateToolCall(executingCall);
+          };
+
+          const promise = executeToolWithHooks(
+            invocation,
+            toolName,
+            signal,
+            tool,
+            liveOutputCallback,
+            {
               shellExecutionConfig,
-              setPidCallback,
-              this.config,
-              request.originalRequestName,
-            );
-          } else {
-            promise = executeToolWithHooks(
-              invocation,
-              toolName,
-              signal,
-              tool,
-              liveOutputCallback,
-              shellExecutionConfig,
-              undefined,
-              this.config,
-              request.originalRequestName,
-            );
-          }
+              setExecutionIdCallback,
+              isClientInitiated: request.isClientInitiated,
+              isUserConfirmed: request.isUserConfirmed ?? false,
+            },
+            this.config,
+            request.originalRequestName,
+            true, // skipBeforeHook
+          );
 
           const toolResult: ToolResult = await promise;
+
+          if (call.request.inputModifiedByHook) {
+            const modificationMsg = `\n\n[System] Tool input parameters were modified by a hook before execution.`;
+            if (typeof toolResult.llmContent === 'string') {
+              toolResult.llmContent += modificationMsg;
+            } else if (Array.isArray(toolResult.llmContent)) {
+              toolResult.llmContent.push({ text: modificationMsg });
+            } else if (toolResult.llmContent) {
+              toolResult.llmContent = [
+                toolResult.llmContent,
+                { text: modificationMsg },
+              ];
+            }
+          }
 
           if (signal.aborted) {
             completedToolCall = await this.createCancelledResult(
@@ -151,19 +171,22 @@ export class ToolExecutor {
               toolResult.error.type,
               displayText,
               toolResult.tailToolCallRequest,
+              toolResult.display,
             );
           }
         } catch (executionError: unknown) {
           spanMetadata.error = executionError;
-          const isAbortError =
-            executionError instanceof Error &&
-            (executionError.name === 'AbortError' ||
+          const abortedByError =
+            isAbortError(executionError) ||
+            (executionError instanceof Error &&
               executionError.message.includes('Operation cancelled by user'));
 
-          if (signal.aborted || isAbortError) {
+          if (signal.aborted || abortedByError) {
             completedToolCall = await this.createCancelledResult(
               call,
-              'User cancelled tool execution.',
+              isAbortError(executionError)
+                ? 'Operation cancelled.'
+                : 'User cancelled tool execution.',
             );
           } else {
             const error =
@@ -188,6 +211,15 @@ export class ToolExecutor {
     call: ToolCall,
     content: PartListUnion,
   ): Promise<{ truncatedContent: PartListUnion; outputFile?: string }> {
+    if (this.config.isContextManagementEnabled()) {
+      const distiller = new ToolOutputDistillationService(
+        this.config,
+        this.context.geminiClient,
+        this.context.promptId,
+      );
+      return distiller.distill(call.request.name, call.request.callId, content);
+    }
+
     const toolName = call.request.name;
     const callId = call.request.callId;
     let outputFile: string | undefined;
@@ -202,10 +234,10 @@ export class ToolExecutor {
           toolName,
           callId,
           this.config.storage.getProjectTempDir(),
-          this.config.getSessionId(),
+          this.context.promptId,
         );
         outputFile = savedPath;
-        const truncatedContent = formatTruncatedToolOutput(
+        let truncatedContent = formatTruncatedToolOutput(
           content,
           outputFile,
           threshold,
@@ -220,6 +252,17 @@ export class ToolExecutor {
             threshold,
           }),
         );
+
+        if (
+          typeof truncatedContent === 'string' &&
+          Buffer.byteLength(truncatedContent, 'utf8') >
+            MAX_STORED_TOOL_OUTPUT_BYTES
+        ) {
+          truncatedContent = truncateToolOutput(
+            truncatedContent,
+            MAX_STORED_TOOL_OUTPUT_BYTES,
+          );
+        }
 
         return { truncatedContent, outputFile };
       }
@@ -241,14 +284,25 @@ export class ToolExecutor {
             toolName,
             callId,
             this.config.storage.getProjectTempDir(),
-            this.config.getSessionId(),
+            this.context.promptId,
           );
           outputFile = savedPath;
-          const truncatedText = formatTruncatedToolOutput(
+          let truncatedText = formatTruncatedToolOutput(
             textContent,
             outputFile,
             threshold,
           );
+
+          if (
+            typeof truncatedText === 'string' &&
+            Buffer.byteLength(truncatedText, 'utf8') >
+              MAX_STORED_TOOL_OUTPUT_BYTES
+          ) {
+            truncatedText = truncateToolOutput(
+              truncatedText,
+              MAX_STORED_TOOL_OUTPUT_BYTES,
+            );
+          }
 
           // We need to return a NEW array to avoid mutating the original toolResult if it matters,
           // though here we are creating the response so it's probably fine to mutate or return new.
@@ -271,7 +325,131 @@ export class ToolExecutor {
       }
     }
 
-    return { truncatedContent: content, outputFile };
+    const ensureOutputFile = async (
+      rawText: string,
+    ): Promise<string | undefined> => {
+      if (!outputFile) {
+        try {
+          const { outputFile: savedPath } = await saveTruncatedToolOutput(
+            rawText,
+            toolName,
+            callId,
+            this.config.storage.getProjectTempDir(),
+            this.context.promptId,
+          );
+          outputFile = savedPath;
+        } catch {
+          // Ignore error during disk save
+        }
+      }
+      return outputFile;
+    };
+
+    let finalContent: PartListUnion = content;
+    if (typeof finalContent === 'string') {
+      if (
+        Buffer.byteLength(finalContent, 'utf8') > MAX_STORED_TOOL_OUTPUT_BYTES
+      ) {
+        const savedPath = await ensureOutputFile(finalContent);
+        finalContent = truncateToolOutput(
+          finalContent,
+          MAX_STORED_TOOL_OUTPUT_BYTES,
+          savedPath,
+        );
+      }
+    } else if (Array.isArray(finalContent)) {
+      const textParts: string[] = [];
+      let totalBytes = 0;
+      for (const part of finalContent) {
+        const text =
+          typeof part === 'string'
+            ? part
+            : typeof part === 'object' &&
+                part !== null &&
+                'text' in part &&
+                typeof part.text === 'string'
+              ? part.text
+              : undefined;
+        if (text !== undefined) {
+          if (textParts.length > 0) {
+            totalBytes += 1;
+          }
+          textParts.push(text);
+          totalBytes += Buffer.byteLength(text, 'utf8');
+        }
+      }
+      if (totalBytes > MAX_STORED_TOOL_OUTPUT_BYTES) {
+        await ensureOutputFile(textParts.join('\n'));
+      }
+
+      let remainingBytes = MAX_STORED_TOOL_OUTPUT_BYTES;
+      let budgetExhausted = false;
+      const processedParts: PartUnion[] = [];
+
+      for (const part of finalContent) {
+        if (typeof part === 'string') {
+          if (budgetExhausted) {
+            continue;
+          }
+          const partBytes = Buffer.byteLength(part, 'utf8');
+          if (partBytes > remainingBytes) {
+            const savedPath = await ensureOutputFile(part);
+            processedParts.push(
+              truncateToolOutput(part, remainingBytes, savedPath),
+            );
+            budgetExhausted = true;
+            remainingBytes = 0;
+          } else {
+            processedParts.push(part);
+            remainingBytes = Math.max(0, remainingBytes - partBytes - 1);
+          }
+        } else if (
+          typeof part === 'object' &&
+          part !== null &&
+          'text' in part &&
+          typeof part.text === 'string'
+        ) {
+          if (budgetExhausted) {
+            continue;
+          }
+          const partBytes = Buffer.byteLength(part.text, 'utf8');
+          if (partBytes > remainingBytes) {
+            const savedPath = await ensureOutputFile(part.text);
+            processedParts.push({
+              ...part,
+              text: truncateToolOutput(part.text, remainingBytes, savedPath),
+            });
+            budgetExhausted = true;
+            remainingBytes = 0;
+          } else {
+            processedParts.push(part);
+            remainingBytes = Math.max(0, remainingBytes - partBytes - 1);
+          }
+        } else {
+          processedParts.push(part);
+        }
+      }
+      finalContent = processedParts;
+    } else if (
+      typeof finalContent === 'object' &&
+      finalContent !== null &&
+      'text' in finalContent &&
+      typeof finalContent.text === 'string' &&
+      Buffer.byteLength(finalContent.text, 'utf8') >
+        MAX_STORED_TOOL_OUTPUT_BYTES
+    ) {
+      const savedPath = await ensureOutputFile(finalContent.text);
+      finalContent = {
+        ...finalContent,
+        text: truncateToolOutput(
+          finalContent.text,
+          MAX_STORED_TOOL_OUTPUT_BYTES,
+          savedPath,
+        ),
+      };
+    }
+
+    return { truncatedContent: finalContent, outputFile };
   }
 
   private async createCancelledResult(
@@ -299,11 +477,21 @@ export class ToolExecutor {
 
       outputFile = truncatedOutputFile;
       responseParts = convertToFunctionResponse(
-        call.request.name,
+        call.request.originalRequestName ?? call.request.name,
         call.request.callId,
         output,
         this.config.getActiveModel(),
+        this.config,
       );
+      if (!this.config.isContextManagementEnabled()) {
+        responseParts = responseParts.map((part) =>
+          truncateFunctionResponsePart(
+            part,
+            MAX_STORED_TOOL_OUTPUT_BYTES,
+            outputFile,
+          ),
+        );
+      }
 
       // Inject the cancellation error into the response object
       const mainPart = responseParts[0];
@@ -316,7 +504,7 @@ export class ToolExecutor {
         {
           functionResponse: {
             id: call.request.callId,
-            name: call.request.name,
+            name: call.request.originalRequestName ?? call.request.name,
             response: { error: errorMessage },
           },
         },
@@ -329,6 +517,7 @@ export class ToolExecutor {
       response: {
         callId: call.request.callId,
         responseParts,
+        display: toolResult?.display,
         resultDisplay: toolResult?.returnDisplay,
         error: undefined,
         errorType: undefined,
@@ -354,16 +543,27 @@ export class ToolExecutor {
     const toolName = call.request.originalRequestName || call.request.name;
     const callId = call.request.callId;
 
-    const response = convertToFunctionResponse(
+    const rawResponse = convertToFunctionResponse(
       toolName,
       callId,
       content,
       this.config.getActiveModel(),
+      this.config,
     );
+    const response = this.config.isContextManagementEnabled()
+      ? rawResponse
+      : rawResponse.map((part) =>
+          truncateFunctionResponsePart(
+            part,
+            MAX_STORED_TOOL_OUTPUT_BYTES,
+            outputFile,
+          ),
+        );
 
     const successResponse: ToolCallResponseInfo = {
       callId,
       responseParts: response,
+      display: toolResult.display,
       resultDisplay: toolResult.returnDisplay,
       error: undefined,
       errorType: undefined,
@@ -398,12 +598,14 @@ export class ToolExecutor {
     errorType?: ToolErrorType,
     returnDisplay?: string,
     tailToolCallRequest?: { name: string; args: Record<string, unknown> },
+    display?: ToolDisplay,
   ): ErroredToolCall {
     const response = this.createErrorResponse(
       call.request,
       error,
       errorType,
       returnDisplay,
+      display,
     );
     const startTime = 'startTime' in call ? call.startTime : undefined;
 
@@ -425,11 +627,13 @@ export class ToolExecutor {
     error: Error,
     errorType: ToolErrorType | undefined,
     returnDisplay?: string,
+    display?: ToolDisplay,
   ): ToolCallResponseInfo {
     const displayText = returnDisplay ?? error.message;
     return {
       callId: request.callId,
       error,
+      display,
       responseParts: [
         {
           functionResponse: {

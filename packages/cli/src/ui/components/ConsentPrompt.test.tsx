@@ -33,14 +33,13 @@ describe('ConsentPrompt', () => {
 
   it('renders a string prompt with MarkdownDisplay', async () => {
     const prompt = 'Are you sure?';
-    const { waitUntilReady, unmount } = render(
+    const { unmount } = await render(
       <ConsentPrompt
         prompt={prompt}
         onConfirm={onConfirm}
         terminalWidth={terminalWidth}
       />,
     );
-    await waitUntilReady();
 
     expect(MockedMarkdownDisplay).toHaveBeenCalledWith(
       {
@@ -55,14 +54,13 @@ describe('ConsentPrompt', () => {
 
   it('renders a ReactNode prompt directly', async () => {
     const prompt = <Text>Are you sure?</Text>;
-    const { lastFrame, waitUntilReady, unmount } = render(
+    const { lastFrame, unmount } = await render(
       <ConsentPrompt
         prompt={prompt}
         onConfirm={onConfirm}
         terminalWidth={terminalWidth}
       />,
     );
-    await waitUntilReady();
 
     expect(MockedMarkdownDisplay).not.toHaveBeenCalled();
     expect(lastFrame()).toContain('Are you sure?');
@@ -71,14 +69,13 @@ describe('ConsentPrompt', () => {
 
   it('calls onConfirm with true when "Yes" is selected', async () => {
     const prompt = 'Are you sure?';
-    const { waitUntilReady, unmount } = render(
+    const { waitUntilReady, unmount } = await render(
       <ConsentPrompt
         prompt={prompt}
         onConfirm={onConfirm}
         terminalWidth={terminalWidth}
       />,
     );
-    await waitUntilReady();
 
     const onSelect = MockedRadioButtonSelect.mock.calls[0][0].onSelect;
     await act(async () => {
@@ -92,14 +89,13 @@ describe('ConsentPrompt', () => {
 
   it('calls onConfirm with false when "No" is selected', async () => {
     const prompt = 'Are you sure?';
-    const { waitUntilReady, unmount } = render(
+    const { waitUntilReady, unmount } = await render(
       <ConsentPrompt
         prompt={prompt}
         onConfirm={onConfirm}
         terminalWidth={terminalWidth}
       />,
     );
-    await waitUntilReady();
 
     const onSelect = MockedRadioButtonSelect.mock.calls[0][0].onSelect;
     await act(async () => {
@@ -113,14 +109,13 @@ describe('ConsentPrompt', () => {
 
   it('passes correct items to RadioButtonSelect', async () => {
     const prompt = 'Are you sure?';
-    const { waitUntilReady, unmount } = render(
+    const { unmount } = await render(
       <ConsentPrompt
         prompt={prompt}
         onConfirm={onConfirm}
         terminalWidth={terminalWidth}
       />,
     );
-    await waitUntilReady();
 
     expect(MockedRadioButtonSelect).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -131,6 +126,45 @@ describe('ConsentPrompt', () => {
       }),
       undefined,
     );
+    unmount();
+  });
+
+  it('selects "Yes" first by default', async () => {
+    const { unmount } = await render(
+      <ConsentPrompt
+        prompt="Are you sure?"
+        onConfirm={onConfirm}
+        terminalWidth={terminalWidth}
+      />,
+    );
+
+    expect(MockedRadioButtonSelect).toHaveBeenCalledWith(
+      expect.objectContaining({ initialIndex: 0 }),
+      undefined,
+    );
+    unmount();
+  });
+
+  it('selects "No" first when defaultToNo is set, so Enter declines', async () => {
+    const { waitUntilReady, unmount } = await render(
+      <ConsentPrompt
+        prompt="Install this extension?"
+        onConfirm={onConfirm}
+        terminalWidth={terminalWidth}
+        defaultToNo
+      />,
+    );
+
+    const { items, initialIndex, onSelect } =
+      MockedRadioButtonSelect.mock.calls[0][0];
+    expect(initialIndex).toBe(1);
+    // Enter selects the highlighted item.
+    await act(async () => {
+      onSelect(items[initialIndex ?? 0].value);
+    });
+    await waitUntilReady();
+
+    expect(onConfirm).toHaveBeenCalledWith(false);
     unmount();
   });
 });

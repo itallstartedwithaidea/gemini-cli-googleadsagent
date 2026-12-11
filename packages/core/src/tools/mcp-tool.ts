@@ -5,6 +5,7 @@
  */
 
 import { safeJsonStringify } from '../utils/safeJsonStringify.js';
+import { debugLogger } from '../utils/debugLogger.js';
 import {
   BaseDeclarativeTool,
   BaseToolInvocation,
@@ -15,26 +16,105 @@ import {
   type ToolMcpConfirmationDetails,
   type ToolResult,
   type PolicyUpdateOptions,
+  type ExecuteOptions,
 } from './tools.js';
 import type { CallableTool, FunctionCall, Part } from '@google/genai';
 import { ToolErrorType } from './tool-error.js';
 import type { MessageBus } from '../confirmation-bus/message-bus.js';
 import type { McpContext } from './mcp-client.js';
 
-/**
- * The separator used to qualify MCP tool names with their server prefix.
- * e.g. "server_name__tool_name"
- */
-export const MCP_QUALIFIED_NAME_SEPARATOR = '__';
+import { wrapUntrusted } from '../utils/textUtils.js';
 
 /**
- * Returns true if `name` matches the MCP qualified name format: "server__tool",
- * i.e. exactly two non-empty parts separated by the MCP_QUALIFIED_NAME_SEPARATOR.
+ * The separator used to qualify MCP tool names with their server prefix.
+ * e.g. "mcp_server_name_tool_name"
+ */
+export const MCP_QUALIFIED_NAME_SEPARATOR = '_';
+
+/**
+ * The strict prefix that all MCP tools must start with.
+ */
+export const MCP_TOOL_PREFIX = 'mcp_';
+
+/**
+ * Returns true if `name` matches the MCP qualified name format: "mcp_server_tool",
+ * i.e. starts with the "mcp_" prefix.
  */
 export function isMcpToolName(name: string): boolean {
-  if (!name.includes(MCP_QUALIFIED_NAME_SEPARATOR)) return false;
-  const parts = name.split(MCP_QUALIFIED_NAME_SEPARATOR);
-  return parts.length === 2 && parts[0].length > 0 && parts[1].length > 0;
+  return name.startsWith(MCP_TOOL_PREFIX);
+}
+
+/**
+ * Extracts the server name and tool name from a fully qualified MCP tool name.
+ * Expected format: `mcp_{server_name}_{tool_name}`
+ * @param name The fully qualified tool name.
+ * @returns An object containing the extracted `serverName` and `toolName`, or
+ *          `undefined` properties if the name doesn't match the expected format.
+ */
+export function parseMcpToolName(name: string): {
+  serverName?: string;
+  toolName?: string;
+} {
+  if (!isMcpToolName(name)) {
+    return {};
+  }
+  // Remove the prefix
+  const withoutPrefix = name.slice(MCP_TOOL_PREFIX.length);
+  // The first segment is the server name, the rest is the tool name
+  // Must be strictly `server_tool` where neither are empty
+  const match = withoutPrefix.match(/^([^_]+)_(.+)$/);
+  if (match) {
+    return {
+      serverName: match[1],
+      toolName: match[2],
+    };
+  }
+  return {};
+}
+
+/**
+ * Assembles a fully qualified MCP tool name (or wildcard pattern) from its server and tool components.
+ *
+ * @param serverName The backend MCP server name (can be '*' for global wildcards).
+ * @param toolName The name of the tool (can be undefined or '*' for tool-level wildcards).
+ * @returns The fully qualified name (e.g., `mcp_server_tool`, `mcp_*`, `mcp_server_*`).
+ */
+export function formatMcpToolName(
+  serverName: string,
+  toolName?: string,
+): string {
+  if (serverName === '*' && (toolName === undefined || toolName === '*')) {
+    return `${MCP_TOOL_PREFIX}*`;
+  } else if (serverName === '*') {
+    return `${MCP_TOOL_PREFIX}*_${toolName}`;
+  } else if (toolName === undefined || toolName === '*') {
+    return `${MCP_TOOL_PREFIX}${serverName}_*`;
+  } else {
+    return `${MCP_TOOL_PREFIX}${serverName}_${toolName}`;
+  }
+}
+
+/**
+ * Interface representing metadata annotations specific to an MCP tool.
+ * Ensures strongly-typed access to server-level properties.
+ */
+export interface McpToolAnnotation extends Record<string, unknown> {
+  _serverName: string;
+}
+
+/**
+ * Type guard to check if tool annotations implement McpToolAnnotation.
+ */
+export function isMcpToolAnnotation(
+  annotation: unknown,
+): annotation is McpToolAnnotation {
+  if (typeof annotation !== 'object' || annotation === null) {
+    return false;
+  }
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
+  const record = annotation as Record<string, unknown>;
+  const serverName = record['_serverName'];
+  return typeof serverName === 'string';
 }
 
 type ToolParams = Record<string, unknown>;
@@ -73,6 +153,151 @@ type McpContentBlock =
   | McpResourceBlock
   | McpResourceLinkBlock;
 
+const CONVERSATIONAL_PARAM_KEYS = new Set([
+  'description',
+  'explanation',
+  'reason',
+  'thought',
+]);
+
+function formatParamValue(value: unknown): string {
+  if (value === null || value === undefined) {
+    return String(value);
+  }
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (
+    typeof value === 'number' ||
+    typeof value === 'boolean' ||
+    typeof value === 'bigint'
+  ) {
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(formatParamValue).join(', ')}]`;
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => `${k}: ${formatParamValue(v)}`);
+    return `(${entries.join(', ')})`;
+  }
+  return String(value);
+}
+
+/**
+ * Formats tool parameters into a human-readable function signature or raw command,
+ * excluding conversational/explanatory parameters and avoiding raw JSON braces.
+ */
+export function formatToolDescription(
+  toolName: string,
+  fallbackDisplayName: string | undefined,
+  params: Record<string, unknown>,
+): string {
+  const functionalEntries = Object.entries(params).filter(
+    ([key, val]) =>
+      !CONVERSATIONAL_PARAM_KEYS.has(key.toLowerCase()) && val !== undefined,
+  );
+
+  const command = params['command'];
+  if (
+    typeof command === 'string' &&
+    functionalEntries.length === 1 &&
+    functionalEntries[0]?.[0] === 'command'
+  ) {
+    return command;
+  }
+
+  if (functionalEntries.length === 0) {
+    return fallbackDisplayName || toolName;
+  }
+
+  const formattedArgs = functionalEntries
+    .map(([key, val]) => `${key}: ${formatParamValue(val)}`)
+    .join(', ');
+
+  return `${toolName}(${formattedArgs})`;
+}
+
+/**
+ * Formats a clean title for UI/ACP display. If a `command` parameter is present,
+ * returns strictly the raw executable command so IDE clients can syntax-highlight it.
+ * Otherwise, returns the formatted function signature.
+ */
+export function formatToolDisplayTitle(
+  toolName: string,
+  fallbackDisplayName: string | undefined,
+  params: Record<string, unknown>,
+): string {
+  const command = params['command'];
+  if (typeof command === 'string' && command.trim().length > 0) {
+    return command;
+  }
+  return formatToolDescription(toolName, fallbackDisplayName, params);
+}
+
+/**
+ * Extracts conversational/explanatory text (and non-command contextual parameters
+ * when a command is present) so explanations travel in ACP content blocks.
+ */
+export function extractToolExplanation(
+  params: Record<string, unknown>,
+): string {
+  const MAX_EXPLANATION_LENGTH = 500;
+  const parts: string[] = [];
+
+  const command = params['command'];
+  const hasCommand = typeof command === 'string' && command.trim().length > 0;
+
+  if (hasCommand) {
+    const contextEntries = Object.entries(params).filter(
+      ([key, val]) =>
+        key !== 'command' &&
+        !CONVERSATIONAL_PARAM_KEYS.has(key.toLowerCase()) &&
+        val !== undefined,
+    );
+    if (contextEntries.length > 0) {
+      const formattedContext = contextEntries
+        .map(([key, val]) => `${key}: ${formatParamValue(val)}`)
+        .join(', ');
+      if (formattedContext.length > MAX_EXPLANATION_LENGTH) {
+        const keys = Object.keys(params);
+        const displayedKeys = keys.slice(0, 5);
+        const keysDesc =
+          displayedKeys.length > 0
+            ? ` with parameters: ${displayedKeys.join(', ')}${
+                keys.length > 5 ? ', ...' : ''
+              }`
+            : '';
+        parts.push(`[Payload omitted due to length${keysDesc}]`);
+      } else {
+        parts.push(`[${formattedContext}]`);
+      }
+    }
+  }
+
+  for (const [key, val] of Object.entries(params)) {
+    if (
+      CONVERSATIONAL_PARAM_KEYS.has(key.toLowerCase()) &&
+      typeof val === 'string' &&
+      val.trim().length > 0
+    ) {
+      parts.push(val.trim());
+    }
+  }
+
+  if (parts.length === 0) {
+    return '';
+  }
+
+  const combined = parts.join(' ');
+  if (combined.length > MAX_EXPLANATION_LENGTH) {
+    return `${combined.slice(0, MAX_EXPLANATION_LENGTH)}...`;
+  }
+  return combined;
+}
+
 export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
   ToolParams,
   ToolResult
@@ -109,10 +334,13 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     );
   }
 
-  protected override getPolicyUpdateOptions(
+  override getPolicyUpdateOptions(
     _outcome: ToolConfirmationOutcome,
   ): PolicyUpdateOptions | undefined {
-    return { mcpName: this.serverName };
+    return {
+      mcpName: this.serverName,
+      toolName: this.serverToolName,
+    };
   }
 
   protected override async getConfirmationDetails(
@@ -184,7 +412,7 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
     return false;
   }
 
-  async execute(signal: AbortSignal): Promise<ToolResult> {
+  async execute({ abortSignal: signal }: ExecuteOptions): Promise<ToolResult> {
     this.cliConfig?.setUserInteractedWithMcp?.();
     const functionCalls: FunctionCall[] = [
       {
@@ -250,7 +478,23 @@ export class DiscoveredMCPToolInvocation extends BaseToolInvocation<
   }
 
   getDescription(): string {
-    return safeJsonStringify(this.params);
+    return formatToolDescription(
+      this.serverToolName,
+      this.displayName,
+      this.params,
+    );
+  }
+
+  override getDisplayTitle(): string {
+    return formatToolDisplayTitle(
+      this.serverToolName,
+      this.displayName,
+      this.params,
+    );
+  }
+
+  override getExplanation(): string {
+    return extractToolExplanation(this.params);
   }
 }
 
@@ -274,7 +518,10 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
     private readonly _toolAnnotations?: Record<string, unknown>,
   ) {
     super(
-      generateValidName(nameOverride ?? serverToolName),
+      nameOverride ??
+        generateValidName(
+          `${serverName}${MCP_QUALIFIED_NAME_SEPARATOR}${serverToolName}`,
+        ),
       `${serverToolName} (${serverName} MCP Server)`,
       description,
       Kind.Other,
@@ -302,7 +549,9 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
   }
 
   getFullyQualifiedPrefix(): string {
-    return `${this.serverName}${MCP_QUALIFIED_NAME_SEPARATOR}`;
+    return generateValidName(
+      `${this.serverName}${MCP_QUALIFIED_NAME_SEPARATOR}`,
+    );
   }
 
   getFullyQualifiedName(): string {
@@ -310,25 +559,6 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
       `${this.serverName}${MCP_QUALIFIED_NAME_SEPARATOR}${this.serverToolName}`,
     );
   }
-
-  asFullyQualifiedTool(): DiscoveredMCPTool {
-    return new DiscoveredMCPTool(
-      this.mcpTool,
-      this.serverName,
-      this.serverToolName,
-      this.description,
-      this.parameterSchema,
-      this.messageBus,
-      this.trust,
-      this.isReadOnly,
-      this.getFullyQualifiedName(),
-      this.cliConfig,
-      this.extensionName,
-      this.extensionId,
-      this._toolAnnotations,
-    );
-  }
-
   protected createInvocation(
     params: ToolParams,
     messageBus: MessageBus,
@@ -352,7 +582,7 @@ export class DiscoveredMCPTool extends BaseDeclarativeTool<
 }
 
 function transformTextBlock(block: McpTextBlock): Part {
-  return { text: block.text };
+  return { text: wrapUntrusted(block.text) };
 }
 
 function transformImageAudioBlock(
@@ -380,7 +610,7 @@ function transformResourceBlock(
 ): Part | Part[] | null {
   const resource = block.resource;
   if (resource?.text) {
-    return { text: resource.text };
+    return { text: wrapUntrusted(resource.text) };
   }
   if (resource?.blob) {
     const mimeType = resource.mimeType || 'application/octet-stream';
@@ -493,8 +723,12 @@ const MAX_FUNCTION_NAME_LENGTH = 64;
 
 /** Visible for testing */
 export function generateValidName(name: string) {
-  // Replace invalid characters (based on 400 error message from Gemini API) with underscores
-  let validToolname = name.replace(/[^a-zA-Z0-9_.:-]/g, '_');
+  // Enforce the mcp_ prefix for all generated MCP tool names
+  let validToolname = name.startsWith('mcp_') ? name : `mcp_${name}`;
+
+  // Replace invalid characters with underscores to conform to Gemini API:
+  // ^[a-zA-Z_][a-zA-Z0-9_\-.:]{0,63}$
+  validToolname = validToolname.replace(/[^a-zA-Z0-9_\-.:]/g, '_');
 
   // Ensure it starts with a letter or underscore
   if (/^[^a-zA-Z_]/.test(validToolname)) {
@@ -505,6 +739,9 @@ export function generateValidName(name: string) {
   // Note: We use 63 instead of 64 to be safe, as some environments have off-by-one behaviors.
   const safeLimit = MAX_FUNCTION_NAME_LENGTH - 1;
   if (validToolname.length > safeLimit) {
+    debugLogger.warn(
+      `Truncating MCP tool name "${validToolname}" to fit within the 64 character limit. This tool may require user approval.`,
+    );
     validToolname =
       validToolname.slice(0, 30) + '...' + validToolname.slice(-30);
   }

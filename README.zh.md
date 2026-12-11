@@ -76,7 +76,7 @@
 内置的技能（`.gemini/skills/google-ads-agent/`）对任何广告相关问题自动激活。它提供：
 
 - **GAQL 专业知识** — 了解 Google Ads Query Language 语法、常见模式和成本微转换
-- **API v22 知识** — 当前 API 版本、认证模式、速率限制
+- **API v26 知识** — 当前 API 版本、认证模式、速率限制
 - **广告系列分析** — 趋势、异常、低效表现者、预算分配
 - **写入安全** — 执行前始终展示拟议更改
 
@@ -146,7 +146,7 @@ cp -r gemini-cli-googleadsagent/.gemini/skills/google-ads-agent/ your-project/.g
 - [命令参考](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Commands-Reference)
   — 三个命令的完整文档及示例
 - [Google Ads 代理技能](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Google-Ads-Agent-Skill)
-  — GAQL 模式、API v22 知识、写入安全
+  — GAQL 模式、API v26 知识、写入安全
 - [配置](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Configuration)
   — 设置、环境变量、模型选择
 - [相关项目](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Related-Projects)

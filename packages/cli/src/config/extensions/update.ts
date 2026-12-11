@@ -11,11 +11,16 @@ import {
 } from '../../ui/state/extensions.js';
 import { loadInstallMetadata } from '../extension.js';
 import { checkForExtensionUpdate } from './github.js';
-import { debugLogger, type GeminiCLIExtension } from '@google/gemini-cli-core';
-import * as fs from 'node:fs';
-import { getErrorMessage } from '../../utils/errors.js';
+import {
+  debugLogger,
+  getErrorMessage,
+  type GeminiCLIExtension,
+  IntegrityDataStatus,
+} from '@google/gemini-cli-core';
 import { copyExtension, type ExtensionManager } from '../extension-manager.js';
 import { ExtensionStorage } from './storage.js';
+import { removeDirectoryWithRetry } from '../../utils/retry.js';
+import { ExtensionConsentDeclinedError } from './extensionConsentErrors.js';
 
 export interface ExtensionUpdateInfo {
   name: string;
@@ -48,6 +53,26 @@ export async function updateExtension(
       `Extension ${extension.name} cannot be updated, type is unknown.`,
     );
   }
+
+  try {
+    const status = await extensionManager.verifyExtensionIntegrity(
+      extension.name,
+      installMetadata,
+    );
+
+    if (status === IntegrityDataStatus.INVALID) {
+      throw new Error('Extension integrity cannot be verified');
+    }
+  } catch (e) {
+    dispatchExtensionStateUpdate({
+      type: 'SET_STATE',
+      payload: { name: extension.name, state: ExtensionUpdateState.ERROR },
+    });
+    throw new Error(
+      `Extension ${extension.name} cannot be updated. ${getErrorMessage(e)}. To fix this, reinstall the extension.`,
+    );
+  }
+
   if (installMetadata?.type === 'link') {
     dispatchExtensionStateUpdate({
       type: 'SET_STATE',
@@ -55,6 +80,24 @@ export async function updateExtension(
     });
     throw new Error(`Extension is linked so does not need to be updated`);
   }
+
+  if (extension.migratedTo) {
+    const migratedState = await checkForExtensionUpdate(
+      {
+        ...extension,
+        installMetadata: { ...installMetadata, source: extension.migratedTo },
+        migratedTo: undefined,
+      },
+      extensionManager,
+    );
+    if (
+      migratedState === ExtensionUpdateState.UPDATE_AVAILABLE ||
+      migratedState === ExtensionUpdateState.UP_TO_DATE
+    ) {
+      installMetadata.source = extension.migratedTo;
+    }
+  }
+
   const originalVersion = extension.version;
 
   const tempDir = await ExtensionStorage.createTmpDir();
@@ -73,6 +116,9 @@ export async function updateExtension(
         type: 'SET_STATE',
         payload: { name: extension.name, state: ExtensionUpdateState.ERROR },
       });
+      if (e instanceof ExtensionConsentDeclinedError) {
+        throw e;
+      }
       throw new Error(
         `Updated extension not found after installation, got error:\n${e}`,
       );
@@ -93,6 +139,11 @@ export async function updateExtension(
       updatedVersion,
     };
   } catch (e) {
+    // A declined update stops before any file changes, so there's nothing to
+    // restore. Its ERROR state keeps auto-update from asking again.
+    if (e instanceof ExtensionConsentDeclinedError) {
+      throw e;
+    }
     debugLogger.error(
       `Error updating extension, rolling back. ${getErrorMessage(e)}`,
     );
@@ -103,7 +154,13 @@ export async function updateExtension(
     await copyExtension(tempDir, extension.path);
     throw e;
   } finally {
-    await fs.promises.rm(tempDir, { recursive: true, force: true });
+    try {
+      await removeDirectoryWithRetry(tempDir);
+    } catch (cleanupError) {
+      debugLogger.warn(
+        `Failed to clean up temp directory ${tempDir}: ${getErrorMessage(cleanupError)}`,
+      );
+    }
   }
 }
 
@@ -114,25 +171,37 @@ export async function updateAllUpdatableExtensions(
   dispatch: (action: ExtensionUpdateAction) => void,
   enableExtensionReloading?: boolean,
 ): Promise<ExtensionUpdateInfo[]> {
-  return (
-    await Promise.all(
-      extensions
-        .filter(
-          (extension) =>
-            extensionsState.get(extension.name)?.status ===
-            ExtensionUpdateState.UPDATE_AVAILABLE,
-        )
-        .map((extension) =>
-          updateExtension(
-            extension,
-            extensionManager,
-            extensionsState.get(extension.name)!.status,
-            dispatch,
-            enableExtensionReloading,
-          ),
-        ),
-    )
-  ).filter((updateInfo) => !!updateInfo);
+  const updatableExtensions = extensions.filter(
+    (extension) =>
+      extensionsState.get(extension.name)?.status ===
+      ExtensionUpdateState.UPDATE_AVAILABLE,
+  );
+  // Every update runs to the end, even when another one fails or is declined.
+  // The filter above leaves only extensions whose state is UPDATE_AVAILABLE.
+  const results = await Promise.allSettled(
+    updatableExtensions.map((extension) =>
+      updateExtension(
+        extension,
+        extensionManager,
+        ExtensionUpdateState.UPDATE_AVAILABLE,
+        dispatch,
+        enableExtensionReloading,
+      ),
+    ),
+  );
+  const updated: ExtensionUpdateInfo[] = [];
+  results.forEach((result, index) => {
+    if (result.status === 'fulfilled') {
+      if (result.value) {
+        updated.push(result.value);
+      }
+    } else {
+      debugLogger.error(
+        `Failed to update extension "${updatableExtensions[index].name}": ${getErrorMessage(result.reason)}`,
+      );
+    }
+  });
+  return updated;
 }
 
 export interface ExtensionUpdateCheckResult {

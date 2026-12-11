@@ -9,16 +9,19 @@ import { type ReactNode } from 'react';
 import { theme } from '../semantic-colors.js';
 import { MarkdownDisplay } from '../utils/MarkdownDisplay.js';
 import { RadioButtonSelect } from './shared/RadioButtonSelect.js';
+import { DialogFooter } from './shared/DialogFooter.js';
 
 type ConsentPromptProps = {
   // If a simple string is given, it will render using markdown by default.
   prompt: ReactNode;
   onConfirm: (value: boolean) => void;
   terminalWidth: number;
+  /** Selects "No" first, so pressing Enter declines. */
+  defaultToNo?: boolean;
 };
 
 export const ConsentPrompt = (props: ConsentPromptProps) => {
-  const { prompt, onConfirm, terminalWidth } = props;
+  const { prompt, onConfirm, terminalWidth, defaultToNo = false } = props;
 
   return (
     <Box
@@ -37,13 +40,18 @@ export const ConsentPrompt = (props: ConsentPromptProps) => {
       ) : (
         prompt
       )}
-      <Box marginTop={1}>
+      <Box marginTop={1} flexDirection="column">
         <RadioButtonSelect
           items={[
             { label: 'Yes', value: true, key: 'Yes' },
             { label: 'No', value: false, key: 'No' },
           ]}
+          initialIndex={defaultToNo ? 1 : 0}
           onSelect={onConfirm}
+        />
+        <DialogFooter
+          primaryAction="Enter to select"
+          navigationActions="↑/↓ to navigate"
         />
       </Box>
     </Box>

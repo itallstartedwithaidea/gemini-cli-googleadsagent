@@ -9,23 +9,21 @@ import { act } from 'react';
 import { renderHook } from '../../test-utils/render.js';
 import { waitFor } from '../../test-utils/async.js';
 import { useSlashCommandProcessor } from './slashCommandProcessor.js';
-import type { SlashCommand } from '../commands/types.js';
-import { CommandKind } from '../commands/types.js';
+import { CommandKind, type SlashCommand } from '../commands/types.js';
 import type { LoadedSettings } from '../../config/settings.js';
 import { MessageType } from '../types.js';
 import { BuiltinCommandLoader } from '../../services/BuiltinCommandLoader.js';
 import { FileCommandLoader } from '../../services/FileCommandLoader.js';
 import { McpPromptLoader } from '../../services/McpPromptLoader.js';
 import {
-  type GeminiClient,
-  type UserFeedbackPayload,
   SlashCommandStatus,
   MCPDiscoveryState,
+  ToolConfirmationOutcome,
   makeFakeConfig,
   coreEvents,
-  CoreEvent,
+  type GeminiClient,
+  type SerializableConfirmationDetails,
 } from '@google/gemini-cli-core';
-import { SlashCommandConflictHandler } from '../../services/SlashCommandConflictHandler.js';
 
 const {
   logSlashCommand,
@@ -111,6 +109,18 @@ vi.mock('../../utils/cleanup.js', () => ({
   runExitCleanup: mockRunExitCleanup,
 }));
 
+function hasOnConfirm(
+  details: SerializableConfirmationDetails | undefined,
+): details is SerializableConfirmationDetails & {
+  onConfirm: (outcome: ToolConfirmationOutcome) => Promise<void>;
+} {
+  return (
+    !!details &&
+    'onConfirm' in details &&
+    typeof details.onConfirm === 'function'
+  );
+}
+
 function createTestCommand(
   overrides: Partial<SlashCommand>,
   kind: CommandKind = CommandKind.BUILT_IN,
@@ -186,32 +196,12 @@ describe('useSlashCommandProcessor', () => {
     mockFileLoadCommands.mockResolvedValue(Object.freeze(fileCommands));
     mockMcpLoadCommands.mockResolvedValue(Object.freeze(mcpCommands));
 
-    const conflictHandler = new SlashCommandConflictHandler();
-    conflictHandler.start();
-
-    const handleFeedback = (payload: UserFeedbackPayload) => {
-      let type = MessageType.INFO;
-      if (payload.severity === 'error') {
-        type = MessageType.ERROR;
-      } else if (payload.severity === 'warning') {
-        type = MessageType.WARNING;
-      }
-      mockAddItem(
-        {
-          type,
-          text: payload.message,
-        },
-        Date.now(),
-      );
-    };
-    coreEvents.on(CoreEvent.UserFeedback, handleFeedback);
-
     let result!: { current: ReturnType<typeof useSlashCommandProcessor> };
     let unmount!: () => void;
     let rerender!: (props?: unknown) => void;
 
     await act(async () => {
-      const hook = renderHook(() =>
+      const hook = await renderHook(() =>
         useSlashCommandProcessor(
           mockConfig,
           mockSettings,
@@ -229,15 +219,17 @@ describe('useSlashCommandProcessor', () => {
             openSettingsDialog: vi.fn(),
             openSessionBrowser: vi.fn(),
             openModelDialog: mockOpenModelDialog,
+            openVoiceModelDialog: vi.fn(),
             openAgentConfigDialog,
             openPermissionsDialog: vi.fn(),
             quit: mockSetQuittingMessages,
             setDebugMessage: vi.fn(),
             toggleCorgiMode: vi.fn(),
+            toggleVoiceMode: vi.fn(),
             toggleDebugProfiler: vi.fn(),
             dispatchExtensionStateUpdate: vi.fn(),
             addConfirmUpdateExtensionRequest: vi.fn(),
-            toggleBackgroundShell: vi.fn(),
+            toggleBackgroundTasks: vi.fn(),
             toggleShortcutsHelp: vi.fn(),
             setText: vi.fn(),
           },
@@ -253,8 +245,6 @@ describe('useSlashCommandProcessor', () => {
     });
 
     unmountHook = async () => {
-      conflictHandler.stop();
-      coreEvents.off(CoreEvent.UserFeedback, handleFeedback);
       unmount();
     };
 
@@ -335,57 +325,6 @@ describe('useSlashCommandProcessor', () => {
       expect(mockBuiltinLoadCommands).toHaveBeenCalledTimes(1);
       expect(mockFileLoadCommands).toHaveBeenCalledTimes(1);
       expect(mockMcpLoadCommands).toHaveBeenCalledTimes(1);
-    });
-
-    it('should provide an immutable array of commands to consumers', async () => {
-      const testCommand = createTestCommand({ name: 'test' });
-      const result = await setupProcessorHook({
-        builtinCommands: [testCommand],
-      });
-
-      await waitFor(() => {
-        expect(result.current.slashCommands).toHaveLength(1);
-      });
-
-      const commands = result.current.slashCommands;
-
-      expect(() => {
-        // @ts-expect-error - We are intentionally testing a violation of the readonly type.
-        commands.push(createTestCommand({ name: 'rogue' }));
-      }).toThrow(TypeError);
-    });
-
-    it('should override built-in commands with file-based commands of the same name', async () => {
-      const builtinAction = vi.fn();
-      const fileAction = vi.fn();
-
-      const builtinCommand = createTestCommand({
-        name: 'override',
-        description: 'builtin',
-        action: builtinAction,
-      });
-      const fileCommand = createTestCommand(
-        { name: 'override', description: 'file', action: fileAction },
-        CommandKind.FILE,
-      );
-
-      const result = await setupProcessorHook({
-        builtinCommands: [builtinCommand],
-        fileCommands: [fileCommand],
-      });
-
-      await waitFor(() => {
-        // The service should only return one command with the name 'override'
-        expect(result.current.slashCommands).toHaveLength(1);
-      });
-
-      await act(async () => {
-        await result.current.handleSlashCommand('/override');
-      });
-
-      // Only the file-based command's action should be called.
-      expect(fileAction).toHaveBeenCalledTimes(1);
-      expect(builtinAction).not.toHaveBeenCalled();
     });
   });
 
@@ -500,7 +439,7 @@ describe('useSlashCommandProcessor', () => {
       expect(childAction).toHaveBeenCalledWith(
         expect.objectContaining({
           services: expect.objectContaining({
-            config: mockConfig,
+            agentContext: mockConfig,
           }),
           ui: expect.objectContaining({
             addItem: mockAddItem,
@@ -721,6 +660,108 @@ describe('useSlashCommandProcessor', () => {
 
       expect(mockSetQuittingMessages).toHaveBeenCalledWith(['bye']);
     });
+
+    it('should delete the current session when quit action has deleteSession flag', async () => {
+      const mockDeleteCurrentSessionAsync = vi
+        .fn()
+        .mockResolvedValue(undefined);
+
+      const mockClient = {
+        getChatRecordingService: vi.fn().mockReturnValue({
+          deleteCurrentSessionAsync: mockDeleteCurrentSessionAsync,
+        }),
+      } as unknown as GeminiClient;
+      vi.spyOn(mockConfig, 'getGeminiClient').mockReturnValue(mockClient);
+
+      const quitAction = vi.fn().mockResolvedValue({
+        type: 'quit',
+        deleteSession: true,
+        messages: ['bye'],
+      });
+      const command = createTestCommand({
+        name: 'exit',
+        action: quitAction,
+      });
+      const result = await setupProcessorHook({
+        builtinCommands: [command],
+      });
+
+      await waitFor(() => expect(result.current.slashCommands).toHaveLength(1));
+
+      await act(async () => {
+        await result.current.handleSlashCommand('/exit --delete');
+      });
+
+      expect(mockDeleteCurrentSessionAsync).toHaveBeenCalled();
+      expect(mockSetQuittingMessages).toHaveBeenCalledWith(['bye']);
+    });
+
+    it('should not delete session when quit action does not have deleteSession flag', async () => {
+      const mockDeleteCurrentSessionAsync = vi
+        .fn()
+        .mockResolvedValue(undefined);
+      const mockClient = {
+        getChatRecordingService: vi.fn().mockReturnValue({
+          deleteCurrentSessionAsync: mockDeleteCurrentSessionAsync,
+        }),
+      } as unknown as GeminiClient;
+      vi.spyOn(mockConfig, 'getGeminiClient').mockReturnValue(mockClient);
+
+      const quitAction = vi.fn().mockResolvedValue({
+        type: 'quit',
+        messages: ['bye'],
+      });
+      const command = createTestCommand({
+        name: 'exit',
+        action: quitAction,
+      });
+      const result = await setupProcessorHook({
+        builtinCommands: [command],
+      });
+
+      await waitFor(() => expect(result.current.slashCommands).toHaveLength(1));
+
+      await act(async () => {
+        await result.current.handleSlashCommand('/exit');
+      });
+
+      expect(mockDeleteCurrentSessionAsync).not.toHaveBeenCalled();
+      expect(mockSetQuittingMessages).toHaveBeenCalledWith(['bye']);
+    });
+
+    it('should still quit even if session deletion fails', async () => {
+      const mockClient = {
+        getChatRecordingService: vi.fn().mockReturnValue({
+          deleteCurrentSessionAsync: vi
+            .fn()
+            .mockRejectedValue(new Error('Deletion failed')),
+        }),
+      } as unknown as GeminiClient;
+      vi.spyOn(mockConfig, 'getGeminiClient').mockReturnValue(mockClient);
+
+      const quitAction = vi.fn().mockResolvedValue({
+        type: 'quit',
+        deleteSession: true,
+        messages: ['bye'],
+      });
+      const command = createTestCommand({
+        name: 'exit',
+        action: quitAction,
+      });
+      const result = await setupProcessorHook({
+        builtinCommands: [command],
+      });
+
+      await waitFor(() => expect(result.current.slashCommands).toHaveLength(1));
+
+      await act(async () => {
+        await result.current.handleSlashCommand('/exit --delete');
+      });
+
+      // Should still quit even though deletion threw
+      expect(mockSetQuittingMessages).toHaveBeenCalledWith(['bye']);
+    });
+
     it('should handle "submit_prompt" action returned from a file-based command', async () => {
       const fileCommand = createTestCommand(
         {
@@ -731,7 +772,7 @@ describe('useSlashCommandProcessor', () => {
             content: [{ text: 'The actual prompt from the TOML file.' }],
           }),
         },
-        CommandKind.FILE,
+        CommandKind.USER_FILE,
       );
 
       const result = await setupProcessorHook({
@@ -787,6 +828,348 @@ describe('useSlashCommandProcessor', () => {
         { type: MessageType.USER, text: '/mcpcmd' },
         expect.any(Number),
       );
+    });
+
+    describe('confirm_action', () => {
+      it('re-executes with overwriteConfirmed without re-adding user history or double-firing telemetry', async () => {
+        const saveAction = vi.fn(async (context) => {
+          if (!context.overwriteConfirmed) {
+            return {
+              type: 'confirm_action' as const,
+              prompt: 'Overwrite existing checkpoint?',
+              originalInvocation: {
+                raw: context.invocation?.raw ?? '/chat save my-tag',
+              },
+            };
+          }
+          return {
+            type: 'message' as const,
+            messageType: 'info' as const,
+            content: 'Checkpoint saved.',
+          };
+        });
+
+        const chatCommand = createTestCommand({
+          name: 'chat',
+          subCommands: [
+            createTestCommand({
+              name: 'save',
+              action: saveAction,
+            }),
+          ],
+        });
+
+        const result = await setupProcessorHook({
+          builtinCommands: [chatCommand],
+        });
+        await waitFor(() =>
+          expect(result.current.slashCommands).toHaveLength(1),
+        );
+
+        let commandPromise!: Promise<unknown>;
+        await act(async () => {
+          commandPromise =
+            result.current.handleSlashCommand('/chat save my-tag');
+        });
+
+        await waitFor(() => {
+          expect(result.current.confirmationRequest).not.toBeNull();
+        });
+
+        await act(async () => {
+          result.current.confirmationRequest?.onConfirm(true);
+        });
+        await act(async () => {
+          await commandPromise;
+        });
+
+        expect(saveAction).toHaveBeenCalledTimes(2);
+        expect(result.current.confirmationRequest).toBeNull();
+
+        const userHistoryCalls = mockAddItem.mock.calls.filter(
+          ([item]) => item.type === MessageType.USER,
+        );
+        expect(userHistoryCalls).toHaveLength(1);
+        expect(userHistoryCalls[0]?.[0]).toEqual({
+          type: MessageType.USER,
+          text: '/chat save my-tag',
+        });
+        expect(mockAddItem).toHaveBeenCalledWith(
+          { type: MessageType.INFO, text: 'Checkpoint saved.' },
+          expect.any(Number),
+        );
+
+        expect(logSlashCommand).toHaveBeenCalledTimes(1);
+        expect(logSlashCommand).toHaveBeenCalledWith(
+          mockConfig,
+          expect.objectContaining({
+            command: 'chat',
+            subcommand: 'save',
+            status: SlashCommandStatus.SUCCESS,
+          }),
+        );
+      });
+
+      it('cancels without re-executing when confirmation is declined and logs telemetry once', async () => {
+        const saveAction = vi.fn().mockResolvedValue({
+          type: 'confirm_action',
+          prompt: 'Overwrite existing checkpoint?',
+          originalInvocation: { raw: '/chat save my-tag' },
+        });
+
+        const chatCommand = createTestCommand({
+          name: 'chat',
+          subCommands: [
+            createTestCommand({
+              name: 'save',
+              action: saveAction,
+            }),
+          ],
+        });
+
+        const result = await setupProcessorHook({
+          builtinCommands: [chatCommand],
+        });
+        await waitFor(() =>
+          expect(result.current.slashCommands).toHaveLength(1),
+        );
+
+        let commandPromise!: Promise<unknown>;
+        await act(async () => {
+          commandPromise =
+            result.current.handleSlashCommand('/chat save my-tag');
+        });
+
+        await waitFor(() => {
+          expect(result.current.confirmationRequest).not.toBeNull();
+        });
+
+        await act(async () => {
+          result.current.confirmationRequest?.onConfirm(false);
+        });
+        await act(async () => {
+          await commandPromise;
+        });
+
+        expect(saveAction).toHaveBeenCalledTimes(1);
+        expect(mockAddItem).toHaveBeenCalledTimes(2);
+        expect(mockAddItem).toHaveBeenNthCalledWith(
+          1,
+          { type: MessageType.USER, text: '/chat save my-tag' },
+          expect.any(Number),
+        );
+        expect(mockAddItem).toHaveBeenNthCalledWith(
+          2,
+          { type: MessageType.INFO, text: 'Operation cancelled.' },
+          expect.any(Number),
+        );
+        expect(logSlashCommand).toHaveBeenCalledTimes(1);
+        expect(logSlashCommand).toHaveBeenCalledWith(
+          mockConfig,
+          expect.objectContaining({
+            command: 'chat',
+            subcommand: 'save',
+            status: SlashCommandStatus.SUCCESS,
+          }),
+        );
+      });
+
+      it('logs only a single ERROR telemetry event if confirmed re-execution throws', async () => {
+        const saveAction = vi.fn(async (context) => {
+          if (!context.overwriteConfirmed) {
+            return {
+              type: 'confirm_action' as const,
+              prompt: 'Overwrite existing checkpoint?',
+              originalInvocation: { raw: '/chat save my-tag' },
+            };
+          }
+          throw new Error('Disk write failed');
+        });
+
+        const chatCommand = createTestCommand({
+          name: 'chat',
+          subCommands: [
+            createTestCommand({
+              name: 'save',
+              action: saveAction,
+            }),
+          ],
+        });
+
+        const result = await setupProcessorHook({
+          builtinCommands: [chatCommand],
+        });
+        await waitFor(() =>
+          expect(result.current.slashCommands).toHaveLength(1),
+        );
+
+        let commandPromise!: Promise<unknown>;
+        await act(async () => {
+          commandPromise =
+            result.current.handleSlashCommand('/chat save my-tag');
+        });
+
+        await waitFor(() => {
+          expect(result.current.confirmationRequest).not.toBeNull();
+        });
+
+        await act(async () => {
+          result.current.confirmationRequest?.onConfirm(true);
+        });
+        await act(async () => {
+          await commandPromise;
+        });
+
+        expect(mockAddItem).toHaveBeenCalledWith(
+          { type: MessageType.ERROR, text: 'Disk write failed' },
+          expect.any(Number),
+        );
+        expect(logSlashCommand).toHaveBeenCalledTimes(1);
+        expect(logSlashCommand).toHaveBeenCalledWith(
+          mockConfig,
+          expect.objectContaining({
+            command: 'chat',
+            subcommand: 'save',
+            status: SlashCommandStatus.ERROR,
+          }),
+        );
+      });
+    });
+
+    describe('confirm_shell_commands', () => {
+      it('re-executes with approved commands without re-adding user history or double-firing telemetry', async () => {
+        const shellCmdAction = vi.fn(async (context) => {
+          if (!context.session.sessionShellAllowlist.has('git status')) {
+            return {
+              type: 'confirm_shell_commands' as const,
+              commandsToConfirm: ['git status'],
+              originalInvocation: { raw: '/customcmd' },
+            };
+          }
+          return {
+            type: 'message' as const,
+            messageType: 'info' as const,
+            content: 'Shell command ran.',
+          };
+        });
+
+        const customCommand = createTestCommand(
+          {
+            name: 'customcmd',
+            action: shellCmdAction,
+          },
+          CommandKind.USER_FILE,
+        );
+
+        const result = await setupProcessorHook({
+          fileCommands: [customCommand],
+        });
+        await waitFor(() =>
+          expect(result.current.slashCommands).toHaveLength(1),
+        );
+
+        let commandPromise!: Promise<unknown>;
+        await act(async () => {
+          commandPromise = result.current.handleSlashCommand('/customcmd');
+        });
+
+        await waitFor(() => {
+          expect(result.current.pendingHistoryItems).toHaveLength(1);
+        });
+
+        const pendingItem = result.current.pendingHistoryItems[0];
+        expect(pendingItem?.type).toBe('tool_group');
+        if (pendingItem?.type === 'tool_group') {
+          const details = pendingItem.tools[0]?.confirmationDetails;
+          expect(hasOnConfirm(details)).toBe(true);
+          if (hasOnConfirm(details)) {
+            await act(async () => {
+              await details.onConfirm(ToolConfirmationOutcome.ProceedOnce);
+            });
+          }
+        }
+        await act(async () => {
+          await commandPromise;
+        });
+
+        expect(shellCmdAction).toHaveBeenCalledTimes(2);
+        expect(result.current.pendingHistoryItems).toHaveLength(0);
+
+        const userHistoryCalls = mockAddItem.mock.calls.filter(
+          ([item]) => item.type === MessageType.USER,
+        );
+        expect(userHistoryCalls).toHaveLength(1);
+        expect(logSlashCommand).toHaveBeenCalledTimes(1);
+        expect(logSlashCommand).toHaveBeenCalledWith(
+          mockConfig,
+          expect.objectContaining({
+            command: 'customcmd',
+            status: SlashCommandStatus.SUCCESS,
+          }),
+        );
+      });
+
+      it('declines shell execution without re-executing and logs telemetry once', async () => {
+        const shellCmdAction = vi.fn().mockResolvedValue({
+          type: 'confirm_shell_commands',
+          commandsToConfirm: ['git status'],
+          originalInvocation: { raw: '/customcmd' },
+        });
+
+        const customCommand = createTestCommand(
+          {
+            name: 'customcmd',
+            action: shellCmdAction,
+          },
+          CommandKind.USER_FILE,
+        );
+
+        const result = await setupProcessorHook({
+          fileCommands: [customCommand],
+        });
+        await waitFor(() =>
+          expect(result.current.slashCommands).toHaveLength(1),
+        );
+
+        let commandPromise!: Promise<unknown>;
+        await act(async () => {
+          commandPromise = result.current.handleSlashCommand('/customcmd');
+        });
+
+        await waitFor(() => {
+          expect(result.current.pendingHistoryItems).toHaveLength(1);
+        });
+
+        const pendingItem = result.current.pendingHistoryItems[0];
+        if (pendingItem?.type === 'tool_group') {
+          const details = pendingItem.tools[0]?.confirmationDetails;
+          if (hasOnConfirm(details)) {
+            await act(async () => {
+              await details.onConfirm(ToolConfirmationOutcome.Cancel);
+            });
+          }
+        }
+        await act(async () => {
+          await commandPromise;
+        });
+
+        expect(shellCmdAction).toHaveBeenCalledTimes(1);
+        expect(mockAddItem).toHaveBeenCalledWith(
+          {
+            type: MessageType.INFO,
+            text: 'Slash command shell execution declined.',
+          },
+          expect.any(Number),
+        );
+        expect(logSlashCommand).toHaveBeenCalledTimes(1);
+        expect(logSlashCommand).toHaveBeenCalledWith(
+          mockConfig,
+          expect.objectContaining({
+            command: 'customcmd',
+            status: SlashCommandStatus.SUCCESS,
+          }),
+        );
+      });
     });
   });
 
@@ -866,42 +1249,6 @@ describe('useSlashCommandProcessor', () => {
   });
 
   describe('Command Precedence', () => {
-    it('should override mcp-based commands with file-based commands of the same name', async () => {
-      const mcpAction = vi.fn();
-      const fileAction = vi.fn();
-
-      const mcpCommand = createTestCommand(
-        {
-          name: 'override',
-          description: 'mcp',
-          action: mcpAction,
-        },
-        CommandKind.MCP_PROMPT,
-      );
-      const fileCommand = createTestCommand(
-        { name: 'override', description: 'file', action: fileAction },
-        CommandKind.FILE,
-      );
-
-      const result = await setupProcessorHook({
-        fileCommands: [fileCommand],
-        mcpCommands: [mcpCommand],
-      });
-
-      await waitFor(() => {
-        // The service should only return one command with the name 'override'
-        expect(result.current.slashCommands).toHaveLength(1);
-      });
-
-      await act(async () => {
-        await result.current.handleSlashCommand('/override');
-      });
-
-      // Only the file-based command's action should be called.
-      expect(fileAction).toHaveBeenCalledTimes(1);
-      expect(mcpAction).not.toHaveBeenCalled();
-    });
-
     it('should prioritize a command with a primary name over a command with a matching alias', async () => {
       const quitAction = vi.fn();
       const exitAction = vi.fn();
@@ -917,7 +1264,7 @@ describe('useSlashCommandProcessor', () => {
           name: 'exit',
           action: exitAction,
         },
-        CommandKind.FILE,
+        CommandKind.USER_FILE,
       );
 
       // The order of commands in the final loaded array is not guaranteed,
@@ -949,7 +1296,7 @@ describe('useSlashCommandProcessor', () => {
       });
       const exitCommand = createTestCommand(
         { name: 'exit', action: vi.fn() },
-        CommandKind.FILE,
+        CommandKind.USER_FILE,
       );
 
       const result = await setupProcessorHook({
@@ -971,11 +1318,81 @@ describe('useSlashCommandProcessor', () => {
   });
 
   describe('Lifecycle', () => {
+    it('removes the IDE status listener on unmount after async initialization', async () => {
+      let resolveIdeClient:
+        | ((client: {
+            addStatusChangeListener: (listener: () => void) => void;
+            removeStatusChangeListener: (listener: () => void) => void;
+          }) => void)
+        | undefined;
+      const addStatusChangeListener = vi.fn();
+      const removeStatusChangeListener = vi.fn();
+
+      mockIdeClientGetInstance.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveIdeClient = resolve;
+          }),
+      );
+
+      const result = await setupProcessorHook();
+
+      await act(async () => {
+        resolveIdeClient?.({
+          addStatusChangeListener,
+          removeStatusChangeListener,
+        });
+      });
+
+      result.unmount();
+      unmountHook = undefined;
+
+      expect(addStatusChangeListener).toHaveBeenCalledTimes(1);
+      expect(removeStatusChangeListener).toHaveBeenCalledTimes(1);
+      expect(removeStatusChangeListener).toHaveBeenCalledWith(
+        addStatusChangeListener.mock.calls[0]?.[0],
+      );
+    });
+
+    it('does not register an IDE status listener if unmounted before async initialization resolves', async () => {
+      let resolveIdeClient:
+        | ((client: {
+            addStatusChangeListener: (listener: () => void) => void;
+            removeStatusChangeListener: (listener: () => void) => void;
+          }) => void)
+        | undefined;
+      const addStatusChangeListener = vi.fn();
+      const removeStatusChangeListener = vi.fn();
+
+      mockIdeClientGetInstance.mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            resolveIdeClient = resolve;
+          }),
+      );
+
+      const result = await setupProcessorHook();
+
+      result.unmount();
+      unmountHook = undefined;
+
+      await act(async () => {
+        resolveIdeClient?.({
+          addStatusChangeListener,
+          removeStatusChangeListener,
+        });
+      });
+
+      expect(addStatusChangeListener).not.toHaveBeenCalled();
+      expect(removeStatusChangeListener).not.toHaveBeenCalled();
+    });
+
     it('should abort command loading when the hook unmounts', async () => {
       const abortSpy = vi.spyOn(AbortController.prototype, 'abort');
       const { unmount } = await setupProcessorHook();
 
       unmount();
+      unmountHook = undefined;
 
       expect(abortSpy).toHaveBeenCalledTimes(1);
     });
@@ -1105,120 +1522,5 @@ describe('useSlashCommandProcessor', () => {
     await waitFor(() =>
       expect(result.current.slashCommands).toEqual([newCommand]),
     );
-  });
-
-  describe('Conflict Notifications', () => {
-    it('should display a warning when a command conflict occurs', async () => {
-      const builtinCommand = createTestCommand({ name: 'deploy' });
-      const extensionCommand = createTestCommand(
-        {
-          name: 'deploy',
-          extensionName: 'firebase',
-        },
-        CommandKind.FILE,
-      );
-
-      const result = await setupProcessorHook({
-        builtinCommands: [builtinCommand],
-        fileCommands: [extensionCommand],
-      });
-
-      await waitFor(() => expect(result.current.slashCommands).toHaveLength(2));
-
-      expect(mockAddItem).toHaveBeenCalledWith(
-        expect.objectContaining({
-          type: MessageType.INFO,
-          text: expect.stringContaining('Command conflicts detected'),
-        }),
-        expect.any(Number),
-      );
-
-      expect(mockAddItem).toHaveBeenCalledWith(
-        expect.objectContaining({
-          type: MessageType.INFO,
-          text: expect.stringContaining(
-            "- Command '/deploy' from extension 'firebase' was renamed",
-          ),
-        }),
-        expect.any(Number),
-      );
-    });
-
-    it('should deduplicate conflict warnings across re-renders', async () => {
-      const builtinCommand = createTestCommand({ name: 'deploy' });
-      const extensionCommand = createTestCommand(
-        {
-          name: 'deploy',
-          extensionName: 'firebase',
-        },
-        CommandKind.FILE,
-      );
-
-      const result = await setupProcessorHook({
-        builtinCommands: [builtinCommand],
-        fileCommands: [extensionCommand],
-      });
-
-      await waitFor(() => expect(result.current.slashCommands).toHaveLength(2));
-
-      // First notification
-      expect(mockAddItem).toHaveBeenCalledWith(
-        expect.objectContaining({
-          type: MessageType.INFO,
-          text: expect.stringContaining('Command conflicts detected'),
-        }),
-        expect.any(Number),
-      );
-
-      mockAddItem.mockClear();
-
-      // Trigger a reload or re-render
-      await act(async () => {
-        result.current.commandContext.ui.reloadCommands();
-      });
-
-      // Wait a bit for effect to run
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      // Should NOT have notified again
-      expect(mockAddItem).not.toHaveBeenCalledWith(
-        expect.objectContaining({
-          type: MessageType.INFO,
-          text: expect.stringContaining('Command conflicts detected'),
-        }),
-        expect.any(Number),
-      );
-    });
-
-    it('should correctly identify the winner extension in the message', async () => {
-      const ext1Command = createTestCommand(
-        {
-          name: 'deploy',
-          extensionName: 'firebase',
-        },
-        CommandKind.FILE,
-      );
-      const ext2Command = createTestCommand(
-        {
-          name: 'deploy',
-          extensionName: 'aws',
-        },
-        CommandKind.FILE,
-      );
-
-      const result = await setupProcessorHook({
-        fileCommands: [ext1Command, ext2Command],
-      });
-
-      await waitFor(() => expect(result.current.slashCommands).toHaveLength(2));
-
-      expect(mockAddItem).toHaveBeenCalledWith(
-        expect.objectContaining({
-          type: MessageType.INFO,
-          text: expect.stringContaining("conflicts with extension 'firebase'"),
-        }),
-        expect.any(Number),
-      );
-    });
   });
 });

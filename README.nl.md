@@ -83,7 +83,7 @@ automatisch geactiveerd voor elke advertentiegerelateerde vraag. Het biedt:
 
 - **GAQL-expertise** — kent Google Ads Query Language-syntaxis, veelvoorkomende
   patronen en kostenconversie naar micro-eenheden
-- **API v22-kennis** — huidige API-versie, authenticatiepatronen,
+- **API v26-kennis** — huidige API-versie, authenticatiepatronen,
   snelheidslimieten
 - **Campagne-analyse** — trends, anomalieën, onderpresteerders, budgetallocatie
 - **Schrijfveiligheid** — presenteert altijd voorgestelde wijzigingen vóór
@@ -152,7 +152,7 @@ Volledige documentatie is beschikbaar op de
 - [Commandoreferentie](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Commands-Reference)
   — Volledige docs voor alle drie de commando's met voorbeelden
 - [Google Ads Agent-vaardigheid](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Google-Ads-Agent-Skill)
-  — GAQL-patronen, API v22-kennis, schrijfveiligheid
+  — GAQL-patronen, API v26-kennis, schrijfveiligheid
 - [Configuratie](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Configuration)
   — Instellingen, omgevingsvariabelen, modelselectie
 - [Gerelateerde projecten](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Related-Projects)

@@ -79,7 +79,7 @@
 
 - **GAQL 전문성** — Google Ads Query Language 구문, 일반 패턴, 비용 마이크로
   변환 파악
-- **API v22 지식** — 현재 API 버전, 인증 패턴, 속도 제한
+- **API v26 지식** — 현재 API 버전, 인증 패턴, 속도 제한
 - **캠페인 분석** — 트렌드, 이상 징후, 저성과자, 예산 배분
 - **쓰기 안전성** — 실행 전 항상 제안된 변경사항 제시
 
@@ -140,7 +140,7 @@ npm start
 - [명령어 참조](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Commands-Reference)
   — 모든 명령어의 전체 문서 및 예제
 - [Google Ads 에이전트 스킬](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Google-Ads-Agent-Skill)
-  — GAQL 패턴, API v22 지식, 쓰기 안전성
+  — GAQL 패턴, API v26 지식, 쓰기 안전성
 - [설정](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Configuration)
   — 설정, 환경 변수, 모델 선택
 - [관련 프로젝트](https://github.com/itallstartedwithaidea/gemini-cli-googleadsagent/wiki/Related-Projects)

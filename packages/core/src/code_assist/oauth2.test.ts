@@ -25,6 +25,7 @@ import {
   clearCachedCredentialFile,
   clearOauthClientCache,
   authEvents,
+  readOAuthCredsWithRetry,
 } from './oauth2.js';
 import { UserAccountManager } from '../utils/userAccountManager.js';
 import * as fs from 'node:fs';
@@ -281,6 +282,72 @@ describe('oauth2', () => {
       );
     });
 
+    it('should merge credentials on token refresh preserving refresh_token and other fields', async () => {
+      const mockAuthUrl = 'https://example.com/auth';
+      const mockTokens = {
+        access_token: 'test-access-token',
+        refresh_token: 'test-refresh-token',
+      };
+      const credsPath = path.join(tempHomeDir, GEMINI_DIR, 'oauth_creds.json');
+      await fs.promises.mkdir(path.dirname(credsPath), { recursive: true });
+
+      const initialCreds = {
+        access_token: 'old-access-token',
+        refresh_token: 'persistent-refresh-token',
+        expiry_date: 111111,
+        scope: 'email profile',
+        token_type: 'Bearer',
+      };
+      await fs.promises.writeFile(credsPath, JSON.stringify(initialCreds));
+
+      const mockGenerateAuthUrl = vi.fn().mockReturnValue(mockAuthUrl);
+      const mockGetToken = vi.fn().mockResolvedValue({ tokens: mockTokens });
+      const mockSetCredentials = vi.fn();
+      const mockGetAccessToken = vi
+        .fn()
+        .mockResolvedValue({ token: 'mock-access-token' });
+      const mockGetTokenInfo = vi.fn().mockResolvedValue({});
+      let tokensListener: ((tokens: Credentials) => void) | undefined;
+      const mockOAuth2Client = {
+        generateAuthUrl: mockGenerateAuthUrl,
+        getToken: mockGetToken,
+        setCredentials: mockSetCredentials,
+        getAccessToken: mockGetAccessToken,
+        getTokenInfo: mockGetTokenInfo,
+        credentials: mockTokens,
+        on: vi.fn((event, listener) => {
+          if (event === 'tokens') {
+            tokensListener = listener;
+          }
+        }),
+      } as unknown as OAuth2Client;
+      vi.mocked(OAuth2Client).mockImplementation(() => mockOAuth2Client);
+
+      await getOauthClient(AuthType.LOGIN_WITH_GOOGLE, mockConfig);
+
+      // Trigger token event with refresh payload (missing refresh_token, scope, token_type etc.)
+      const refreshPayload: Credentials = {
+        access_token: 'new-access-token',
+        expiry_date: 222222,
+      };
+
+      if (tokensListener) {
+        await (
+          tokensListener as unknown as (tokens: Credentials) => Promise<void>
+        )(refreshPayload);
+      }
+
+      expect(fs.existsSync(credsPath)).toBe(true);
+      const updatedCreds = JSON.parse(fs.readFileSync(credsPath, 'utf-8'));
+      expect(updatedCreds).toEqual({
+        access_token: 'new-access-token',
+        refresh_token: 'persistent-refresh-token',
+        expiry_date: 222222,
+        scope: 'email profile',
+        token_type: 'Bearer',
+      });
+    });
+
     it('should clear credentials file', async () => {
       // Setup initial state with files
       const credsPath = path.join(tempHomeDir, GEMINI_DIR, 'oauth_creds.json');
@@ -480,6 +547,7 @@ describe('oauth2', () => {
       expect(fs.existsSync(googleAccountPath)).toBe(true);
       if (fs.existsSync(googleAccountPath)) {
         const cachedGoogleAccount = fs.readFileSync(googleAccountPath, 'utf-8');
+
         expect(JSON.parse(cachedGoogleAccount)).toEqual({
           active: 'test-user-code-account@gmail.com',
           old: [],
@@ -679,6 +747,64 @@ describe('oauth2', () => {
         expect(mockFromJSON).toHaveBeenCalledWith(byoidCredentials);
         expect(client).toBe(mockExternalAccountClient);
       });
+
+      it('should fall back to GOOGLE_APPLICATION_CREDENTIALS if default cached credentials are invalid or expired', async () => {
+        // Setup default cached credentials that are expired/invalid
+        const defaultCreds = { refresh_token: 'expired-token' };
+        const defaultCredsPath = path.join(
+          tempHomeDir,
+          GEMINI_DIR,
+          'oauth_creds.json',
+        );
+        await fs.promises.mkdir(path.dirname(defaultCredsPath), {
+          recursive: true,
+        });
+        await fs.promises.writeFile(
+          defaultCredsPath,
+          JSON.stringify(defaultCreds),
+        );
+
+        // Setup valid fallback credentials via environment variable
+        const envCreds = { refresh_token: 'valid-env-token' };
+        const envCredsPath = path.join(tempHomeDir, 'env_creds.json');
+        await fs.promises.writeFile(envCredsPath, JSON.stringify(envCreds));
+        vi.stubEnv('GOOGLE_APPLICATION_CREDENTIALS', envCredsPath);
+
+        let currentCredentials: Credentials | null = null;
+        const mockClient = {
+          setCredentials: vi.fn((creds) => {
+            currentCredentials = creds as Credentials;
+          }),
+          getAccessToken: vi.fn(async () => {
+            if (
+              currentCredentials &&
+              currentCredentials.refresh_token === 'expired-token'
+            ) {
+              throw new Error('Token is expired or revoked');
+            }
+            return { token: 'valid-token' };
+          }),
+          getTokenInfo: vi.fn(async (_token) => {
+            if (
+              currentCredentials &&
+              currentCredentials.refresh_token === 'expired-token'
+            ) {
+              throw new Error('Token is expired or revoked');
+            }
+            return {};
+          }),
+          on: vi.fn(),
+        };
+
+        vi.mocked(OAuth2Client).mockImplementation(
+          () => mockClient as unknown as OAuth2Client,
+        );
+
+        await getOauthClient(AuthType.LOGIN_WITH_GOOGLE, mockConfig);
+
+        // Assert that fallback envCreds were eventually loaded and used
+        expect(mockClient.setCredentials).toHaveBeenCalledWith(envCreds);
+      });
     });
 
     describe('with GCP environment variables', () => {
@@ -846,9 +972,10 @@ describe('oauth2', () => {
 
         // Mock setTimeout to trigger timeout immediately
         const originalSetTimeout = global.setTimeout;
-        global.setTimeout = vi.fn(
-          (callback) => (callback(), {} as unknown as NodeJS.Timeout),
-        ) as unknown as typeof setTimeout;
+        global.setTimeout = vi.fn((callback) => {
+          callback();
+          return {} as unknown as NodeJS.Timeout;
+        }) as unknown as typeof setTimeout;
 
         await expect(
           getOauthClient(AuthType.LOGIN_WITH_GOOGLE, mockConfig),
@@ -857,6 +984,85 @@ describe('oauth2', () => {
         );
 
         global.setTimeout = originalSetTimeout;
+      });
+
+      it('should clear the authorization timeout immediately upon successful web login to prevent memory leaks', async () => {
+        const mockAuthUrl = 'https://example.com/auth';
+        const mockCode = 'test-code';
+        const mockState = 'test-state';
+
+        const mockOAuth2Client = {
+          generateAuthUrl: vi.fn().mockReturnValue(mockAuthUrl),
+          getToken: vi.fn().mockResolvedValue({
+            tokens: {
+              access_token: 'test-token',
+              refresh_token: 'test-refresh',
+            },
+          }),
+          setCredentials: vi.fn().mockImplementation(function (
+            this: { credentials?: unknown },
+            creds: unknown,
+          ) {
+            this.credentials = creds;
+          }),
+          getAccessToken: vi.fn().mockResolvedValue({ token: 'test-token' }),
+          on: vi.fn(),
+          credentials: {},
+        } as unknown as OAuth2Client;
+        vi.mocked(OAuth2Client).mockImplementation(() => mockOAuth2Client);
+
+        vi.spyOn(crypto, 'randomBytes').mockReturnValue(mockState as never);
+        vi.mocked(open).mockImplementation(
+          async () => ({ on: vi.fn() }) as never,
+        );
+
+        let requestCallback!: http.RequestListener;
+        let serverListeningCallback: (value: unknown) => void;
+        const serverListeningPromise = new Promise(
+          (resolve) => (serverListeningCallback = resolve),
+        );
+
+        const mockHttpServer = {
+          listen: vi.fn(
+            (_port: number, _host: string, callback?: () => void) => {
+              if (callback) callback();
+              serverListeningCallback(undefined);
+            },
+          ),
+          close: vi.fn(),
+          on: vi.fn(),
+          address: () => ({ port: 3000 }),
+        };
+        (http.createServer as Mock).mockImplementation((cb) => {
+          requestCallback = cb;
+          return mockHttpServer as unknown as http.Server;
+        });
+
+        const clearTimeoutSpy = vi.spyOn(global, 'clearTimeout');
+
+        const clientPromise = getOauthClient(
+          AuthType.LOGIN_WITH_GOOGLE,
+          mockConfig,
+        );
+        await serverListeningPromise;
+
+        const mockReq = {
+          url: `/oauth2callback?code=${mockCode}&state=${mockState}`,
+        } as http.IncomingMessage;
+        const mockRes = {
+          writeHead: vi.fn(),
+          end: vi.fn(),
+          on: vi.fn(),
+        } as unknown as http.ServerResponse;
+
+        // Trigger the successful server response
+        requestCallback(mockReq, mockRes);
+        await clientPromise;
+
+        // Verify that the watchdog timer was cleared correctly
+        expect(clearTimeoutSpy).toHaveBeenCalled();
+
+        clearTimeoutSpy.mockRestore();
       });
 
       it('should handle OAuth callback errors with descriptive messages', async () => {
@@ -1349,7 +1555,7 @@ describe('oauth2', () => {
         let dataHandler: ((data: Buffer) => void) | undefined;
         await vi.waitFor(() => {
           const dataCall = stdinOnSpy.mock.calls.find(
-            (call: [string, ...unknown[]]) => call[0] === 'data',
+            (call: [string | symbol, ...unknown[]]) => call[0] === 'data',
           );
           dataHandler = dataCall?.[1] as ((data: Buffer) => void) | undefined;
           if (!dataHandler) throw new Error('stdin handler not registered yet');
@@ -1370,6 +1576,67 @@ describe('oauth2', () => {
 
         stdinOnSpy.mockRestore();
         stdinRemoveListenerSpy.mockRestore();
+      });
+
+      it('should NOT cancel when 0x03 is embedded in a multi-byte escape sequence (Ghostty/VS Code WSL false-positive)', async () => {
+        // Only a lone 0x03 byte is Ctrl+C; a multi-byte escape sequence that
+        // merely contains 0x03 (e.g. from Ghostty on init/resize) must not cancel.
+        const stdinOnSpy = vi
+          .spyOn(process.stdin, 'on')
+          .mockImplementation(() => process.stdin);
+        vi.spyOn(process.stdin, 'removeListener').mockImplementation(
+          () => process.stdin,
+        );
+
+        const mockHttpServer = {
+          listen: vi.fn(),
+          close: vi.fn(),
+          on: vi.fn(),
+          address: () => ({ port: 3000 }),
+        };
+        (http.createServer as Mock).mockImplementation(
+          () => mockHttpServer as unknown as http.Server,
+        );
+        vi.mocked(OAuth2Client).mockImplementation(
+          () =>
+            ({
+              generateAuthUrl: vi.fn().mockReturnValue('https://example.com'),
+              on: vi.fn(),
+            }) as unknown as OAuth2Client,
+        );
+        vi.mocked(open).mockImplementation(
+          async () => ({ on: vi.fn() }) as never,
+        );
+
+        const clientPromise = getOauthClient(
+          AuthType.LOGIN_WITH_GOOGLE,
+          mockConfig,
+        );
+
+        // Grab the registered stdin data handler
+        let dataHandler: ((data: Buffer) => void) | undefined;
+        await vi.waitFor(() => {
+          dataHandler = stdinOnSpy.mock.calls.find(
+            (c: [string | symbol, ...unknown[]]) => c[0] === 'data',
+          )?.[1] as (data: Buffer) => void;
+          if (!dataHandler) throw new Error('handler not registered');
+        });
+
+        // Fire an escape sequence embedding 0x03 — must NOT cancel.
+        dataHandler!(Buffer.from([0x1b, 0x5b, 0x03, 0x4d])); // ESC [ 0x03 M
+
+        // Promise must still be pending (not rejected).
+        const result = await Promise.race([
+          clientPromise.then(
+            () => 'resolved',
+            () => 'rejected',
+          ),
+          new Promise<string>((r) => setTimeout(() => r('pending'), 50)),
+        ]);
+        expect(result).toBe('pending');
+
+        stdinOnSpy.mockRestore();
+        vi.spyOn(process.stdin, 'removeListener').mockRestore();
       });
 
       it('should throw FatalCancellationError when consent is denied', async () => {
@@ -1641,6 +1908,78 @@ describe('oauth2', () => {
         OAuthCredentialStorage.clearCredentials as Mock,
       ).toHaveBeenCalled();
       expect(fs.existsSync(credsPath)).toBe(true); // The unencrypted file should remain
+    });
+  });
+
+  describe('readOAuthCredsWithRetry', () => {
+    let tempDir: string;
+    let tempFilePath: string;
+
+    beforeEach(() => {
+      tempDir = fs.mkdtempSync(
+        path.join(os.tmpdir(), 'gemini-cli-oauth-retry-test-'),
+      );
+      tempFilePath = path.join(tempDir, 'creds.json');
+    });
+
+    afterEach(() => {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+      vi.restoreAllMocks();
+    });
+
+    it('should read file content successfully on first attempt', async () => {
+      fs.writeFileSync(tempFilePath, '{"test": true}', 'utf-8');
+      const content = await readOAuthCredsWithRetry(tempFilePath);
+      expect(content).toBe('{"test": true}');
+    });
+
+    it('should immediately throw ENOENT without retrying', async () => {
+      const nonExistent = path.join(tempDir, 'does-not-exist.json');
+      let readAttempts = 0;
+      const originalReadFile = fs.promises.readFile;
+      vi.spyOn(fs.promises, 'readFile').mockImplementation(async (p, opts) => {
+        readAttempts++;
+        return originalReadFile(p, opts);
+      });
+
+      await expect(readOAuthCredsWithRetry(nonExistent, 3)).rejects.toThrow();
+      expect(readAttempts).toBe(1);
+    });
+
+    it('should retry on transient errors and succeed', async () => {
+      fs.writeFileSync(tempFilePath, '{"recovered": true}', 'utf-8');
+      let attempts = 0;
+      const originalReadFile = fs.promises.readFile;
+      vi.spyOn(fs.promises, 'readFile').mockImplementation(
+        async (path, options) => {
+          attempts++;
+          if (attempts < 2) {
+            const err = new Error('Resource busy or locked');
+            (err as unknown as { code: string }).code = 'EBUSY';
+            throw err;
+          }
+          return originalReadFile(path, options);
+        },
+      );
+
+      const content = await readOAuthCredsWithRetry(tempFilePath);
+      expect(content).toBe('{"recovered": true}');
+      expect(attempts).toBe(2);
+    });
+
+    it('should throw if max retries exceeded', async () => {
+      const busyErr = new Error('Resource busy');
+      (busyErr as unknown as { code: string }).code = 'EBUSY';
+      let attempts = 0;
+      vi.spyOn(fs.promises, 'readFile').mockImplementation(async () => {
+        attempts++;
+        throw busyErr;
+      });
+
+      await expect(readOAuthCredsWithRetry(tempFilePath, 3)).rejects.toThrow(
+        'Resource busy',
+      );
+      expect(attempts).toBe(3);
     });
   });
 });

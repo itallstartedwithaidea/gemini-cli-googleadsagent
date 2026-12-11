@@ -62,6 +62,12 @@ describe('summarizers', () => {
       getResolvedConfig: vi.fn().mockReturnValue(mockResolvedConfig),
     } as unknown as ModelConfigService;
 
+    // .config is already set correctly by the getter on the instance.
+    Object.defineProperty(mockConfigInstance, 'promptId', {
+      get: () => 'test-prompt-id',
+      configurable: true,
+    });
+
     mockGeminiClient = new GeminiClient(mockConfigInstance);
     (mockGeminiClient.generateContent as Mock) = vi.fn();
 
@@ -177,6 +183,30 @@ Return the summary string which should first contain an overall summarization of
         .calls[0];
       const contents = calledWith[1];
       expect(contents[0].parts[0].text).toBe(expectedPrompt);
+    });
+
+    it('should preserve $ replacement patterns literally in textToSummarize', async () => {
+      const dollarPayload =
+        "echo $'\\n' && price=$$100 && match=$& && prefix=$`suffix ";
+      const longText = dollarPayload + 'x'.repeat(2000);
+      (mockGeminiClient.generateContent as Mock).mockResolvedValue({
+        candidates: [{ content: { parts: [{ text: 'Summary.' }] } }],
+      });
+
+      await summarizeToolOutput(
+        mockConfigInstance,
+        { model: DEFAULT_GEMINI_MODEL },
+        longText,
+        mockGeminiClient,
+        abortSignal,
+      );
+
+      const calledWith = (mockGeminiClient.generateContent as Mock).mock
+        .calls[0];
+      const contents = calledWith[1];
+      const promptText = contents[0].parts[0].text;
+      expect(promptText).toContain(`"${longText}"`);
+      expect(promptText).not.toContain('{{textToSummarize}}');
     });
   });
 

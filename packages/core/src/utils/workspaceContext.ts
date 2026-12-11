@@ -4,10 +4,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { isNodeError } from '../utils/errors.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { debugLogger } from './debugLogger.js';
+import { resolveToRealPath, hasBlockedPathSegment } from './paths.js';
 
 export type Unsubscribe = () => void;
 
@@ -124,8 +124,10 @@ export class WorkspaceContext {
       if (!fs.existsSync(pathToAdd)) {
         return;
       }
-      // Resolve symlinks
-      const resolved = fs.realpathSync(path.resolve(this.targetDir, pathToAdd));
+      // Resolve symlinks and SFNs canonically
+      const resolved = resolveToRealPath(
+        path.resolve(this.targetDir, pathToAdd),
+      );
       this.readOnlyPaths.add(resolved);
     } catch (e) {
       debugLogger.warn(`Failed to add read-only path ${pathToAdd}:`, e);
@@ -143,7 +145,8 @@ export class WorkspaceContext {
       throw new Error(`Path is not a directory: ${absolutePath}`);
     }
 
-    return fs.realpathSync(absolutePath);
+    // Resolve workspace directory canonically (supporting Windows SFNs)
+    return resolveToRealPath(absolutePath);
   }
 
   /**
@@ -184,11 +187,15 @@ export class WorkspaceContext {
 
       for (const dir of this.directories) {
         if (this.isPathWithinRoot(fullyResolvedPath, dir)) {
+          const relative = path.relative(dir, fullyResolvedPath);
+          if (hasBlockedPathSegment(relative)) {
+            return false;
+          }
           return true;
         }
       }
       return false;
-    } catch (_error) {
+    } catch {
       return false;
     }
   }
@@ -216,7 +223,7 @@ export class WorkspaceContext {
         }
       }
       return false;
-    } catch (_error) {
+    } catch {
       return false;
     }
   }
@@ -227,22 +234,7 @@ export class WorkspaceContext {
    * if it did exist.
    */
   private fullyResolvedPath(pathToCheck: string): string {
-    try {
-      return fs.realpathSync(path.resolve(this.targetDir, pathToCheck));
-    } catch (e: unknown) {
-      if (
-        isNodeError(e) &&
-        e.code === 'ENOENT' &&
-        e.path &&
-        // realpathSync does not set e.path correctly for symlinks to
-        // non-existent files.
-        !this.isFileSymlink(e.path)
-      ) {
-        // If it doesn't exist, e.path contains the fully resolved path.
-        return e.path;
-      }
-      throw e;
-    }
+    return resolveToRealPath(path.resolve(this.targetDir, pathToCheck));
   }
 
   /**
@@ -261,16 +253,5 @@ export class WorkspaceContext {
       relative !== '..' &&
       !path.isAbsolute(relative)
     );
-  }
-
-  /**
-   * Checks if a file path is a symbolic link that points to a file.
-   */
-  private isFileSymlink(filePath: string): boolean {
-    try {
-      return !fs.readlinkSync(filePath).endsWith('/');
-    } catch (_error) {
-      return false;
-    }
   }
 }

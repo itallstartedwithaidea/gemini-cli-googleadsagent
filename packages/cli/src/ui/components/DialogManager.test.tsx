@@ -9,6 +9,7 @@ import { DialogManager } from './DialogManager.js';
 import { describe, it, expect, vi } from 'vitest';
 import { Text } from 'ink';
 import { type UIState } from '../contexts/UIStateContext.js';
+import { type QuotaState } from '../contexts/QuotaContext.js';
 import { type RestartReason } from '../hooks/useIdeTrustListener.js';
 import { type IdeInfo } from '@google/gemini-cli-core';
 
@@ -23,7 +24,9 @@ vi.mock('./FolderTrustDialog.js', () => ({
   FolderTrustDialog: () => <Text>FolderTrustDialog</Text>,
 }));
 vi.mock('./ConsentPrompt.js', () => ({
-  ConsentPrompt: () => <Text>ConsentPrompt</Text>,
+  ConsentPrompt: ({ defaultToNo }: { defaultToNo?: boolean }) => (
+    <Text>{defaultToNo ? 'ConsentPrompt (default: No)' : 'ConsentPrompt'}</Text>
+  ),
 }));
 vi.mock('./ThemeDialog.js', () => ({
   ThemeDialog: () => <Text>ThemeDialog</Text>,
@@ -75,14 +78,6 @@ describe('DialogManager', () => {
     terminalWidth: 80,
     confirmUpdateExtensionRequests: [],
     showIdeRestartPrompt: false,
-    quota: {
-      userTier: undefined,
-      stats: undefined,
-      proQuotaRequest: null,
-      validationRequest: null,
-      overageMenuRequest: null,
-      emptyWalletRequest: null,
-    },
     shouldShowIdePrompt: false,
     isFolderTrustDialogOpen: false,
     loopDetectionConfirmationRequest: null,
@@ -104,16 +99,15 @@ describe('DialogManager', () => {
   };
 
   it('renders nothing by default', async () => {
-    const { lastFrame, waitUntilReady, unmount } = renderWithProviders(
+    const { lastFrame, unmount } = await renderWithProviders(
       <DialogManager {...defaultProps} />,
       { uiState: baseUiState as Partial<UIState> as UIState },
     );
-    await waitUntilReady();
     expect(lastFrame({ allowEmpty: true })).toBe('');
     unmount();
   });
 
-  const testCases: Array<[Partial<UIState>, string]> = [
+  const testCases: Array<[Partial<UIState>, string, Partial<QuotaState>?]> = [
     [
       {
         showIdeRestartPrompt: true,
@@ -122,23 +116,17 @@ describe('DialogManager', () => {
       'IdeTrustChangeDialog',
     ],
     [
+      {},
+      'ProQuotaDialog',
       {
-        quota: {
-          userTier: undefined,
-          stats: undefined,
-          proQuotaRequest: {
-            failedModel: 'a',
-            fallbackModel: 'b',
-            message: 'c',
-            isTerminalQuotaError: false,
-            resolve: vi.fn(),
-          },
-          validationRequest: null,
-          overageMenuRequest: null,
-          emptyWalletRequest: null,
+        proQuotaRequest: {
+          failedModel: 'a',
+          fallbackModel: 'b',
+          message: 'c',
+          isTerminalQuotaError: false,
+          resolve: vi.fn(),
         },
       },
-      'ProQuotaDialog',
     ],
     [
       {
@@ -196,19 +184,77 @@ describe('DialogManager', () => {
 
   it.each(testCases)(
     'renders %s when state is %o',
-    async (uiStateOverride, expectedComponent) => {
-      const { lastFrame, waitUntilReady, unmount } = renderWithProviders(
+    async (
+      uiStateOverride: Partial<UIState>,
+      expectedComponent: string,
+      quotaStateOverride?: Partial<QuotaState>,
+    ) => {
+      const { lastFrame, unmount } = await renderWithProviders(
         <DialogManager {...defaultProps} />,
         {
           uiState: {
             ...baseUiState,
             ...uiStateOverride,
           } as Partial<UIState> as UIState,
+          quotaState: quotaStateOverride,
         },
       );
-      await waitUntilReady();
       expect(lastFrame()).toContain(expectedComponent);
       unmount();
     },
   );
+
+  it('selects "No" first only for requests that ask for it', async () => {
+    const extensionDialog = await renderWithProviders(
+      <DialogManager {...defaultProps} />,
+      {
+        uiState: {
+          ...baseUiState,
+          confirmUpdateExtensionRequests: [
+            {
+              prompt: 'Install this extension?',
+              onConfirm: vi.fn(),
+              defaultToNo: true,
+            },
+          ],
+        } as Partial<UIState> as UIState,
+      },
+    );
+    expect(extensionDialog.lastFrame()).toContain(
+      'ConsentPrompt (default: No)',
+    );
+    extensionDialog.unmount();
+
+    // The terminal setup prompt uses the same queue without `defaultToNo`.
+    const setupDialog = await renderWithProviders(
+      <DialogManager {...defaultProps} />,
+      {
+        uiState: {
+          ...baseUiState,
+          confirmUpdateExtensionRequests: [
+            { prompt: 'Set up Shift+Enter?', onConfirm: vi.fn() },
+          ],
+        } as Partial<UIState> as UIState,
+      },
+    );
+    expect(setupDialog.lastFrame()).toContain('ConsentPrompt');
+    expect(setupDialog.lastFrame()).not.toContain('default: No');
+    setupDialog.unmount();
+
+    const commandDialog = await renderWithProviders(
+      <DialogManager {...defaultProps} />,
+      {
+        uiState: {
+          ...baseUiState,
+          commandConfirmationRequest: {
+            prompt: 'Run this command?',
+            onConfirm: vi.fn(),
+          },
+        } as Partial<UIState> as UIState,
+      },
+    );
+    expect(commandDialog.lastFrame()).toContain('ConsentPrompt');
+    expect(commandDialog.lastFrame()).not.toContain('default: No');
+    commandDialog.unmount();
+  });
 });
