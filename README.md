@@ -560,5 +560,5 @@ instructions.
 
 <p align="center">
   Upstream: Built with ❤️ by Google and the open source community<br>
-  Google Ads extensions by <a href="https://github.com/itallstartedwithaidea">John Williams</a> — Team Lead, Paid Media @ Seer Interactive | <a href="https://ahmeego.com">ahmeego.com</a>
+  Google Ads extensions by <a href="https://github.com/itallstartedwithaidea">John Williams</a> — previously at Seer Interactive | <a href="https://ahmeego.com">ahmeego.com</a>
 </p>
